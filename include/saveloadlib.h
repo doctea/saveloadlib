@@ -3,6 +3,9 @@
 #pragma once
 #include "shared_debug.h"
 #include <Arduino.h>
+#include <new>
+#include <stdint.h>
+#include <stdlib.h>
 
 // Native test stubs may not provide a full Print type definition.
 // A forward declaration is enough for the Print& API declarations below.
@@ -241,6 +244,20 @@ struct SaveableSettingBase {
   }
 };
 
+struct ISaveableSettingHost;
+
+struct SL_ChangeBinding {
+  ISaveableSettingHost* owner;
+  SaveableSettingBase* setting;
+  void* context;
+    uintptr_t token;
+    bool (*read_value)(void*, uintptr_t, char*, size_t);
+    bool (*write_value)(void*, uintptr_t, const char*);
+
+  SL_ChangeBinding()
+      : owner(nullptr), setting(nullptr), context(nullptr), token(0), read_value(nullptr), write_value(nullptr) {}
+};
+
 // Print callback signature for each setting line (declared here so ISaveableSettingHost can use it)
 using SL_PrintCallback = void(*)(const char* line, void* user_ctx);
 
@@ -450,6 +467,11 @@ struct ISaveableSettingHost {
   // Default: no-op.
   virtual void on_after_load() {}
 
+    virtual bool resolve_dynamic_change_binding(char** /*segments*/, int /*seg_count*/,
+      sl_scope_t /*scope*/, SL_ChangeBinding& /*binding*/) { return false; }
+    bool resolve_change_binding(char** segments, int seg_count, sl_scope_t scope,
+      SL_ChangeBinding& binding);
+
   bool remove_setting_by_label(const char* label) {
     int idx = find_setting_index(label);
     if (idx < 0) return false;
@@ -541,6 +563,341 @@ struct ISaveableSettingHost {
   }
 
   virtual ~ISaveableSettingHost() {}
+};
+
+inline bool ISaveableSettingHost::resolve_change_binding(char** segments, int seg_count,
+    sl_scope_t scope, SL_ChangeBinding& binding) {
+  if (!segments || seg_count <= 0) return false;
+  if (seg_count == 1) {
+    int index = find_setting_index(segments[0]);
+    if (index >= 0) {
+      if (!(settings[index].mask & scope)) return false;
+      binding.owner = this;
+      binding.setting = settings[index].setting;
+      return true;
+    }
+    return resolve_dynamic_change_binding(segments, seg_count, scope, binding);
+  }
+  uint16_t hash = sl_fnv1a_16(segments[0]);
+  for (uint8_t i = 0; i < child_count; ++i) {
+    ISaveableSettingHost* child = children[i].host;
+    if (child && child->seg_hash == hash && strcmp(child->get_path_segment(), segments[0]) == 0)
+      return child->resolve_change_binding(segments + 1, seg_count - 1, scope, binding);
+  }
+  return resolve_dynamic_change_binding(segments, seg_count, scope, binding);
+}
+
+using SL_ChangeSetAlloc = void* (*)(size_t);
+using SL_ChangeSetFree = void (*)(void*);
+using SL_ChangeSetOutput = void (*)(const char*, void*);
+
+struct SL_ChangePreview {
+  size_t changed;
+  size_t unchanged;
+  size_t unresolved;
+};
+
+static inline void* sl_changeset_default_alloc(size_t size) { return malloc(size); }
+static inline void sl_changeset_default_free(void* memory) { free(memory); }
+
+class SL_ChangeSet {
+  struct Entry {
+    Entry* next;
+    char* line;
+    SL_ChangeBinding binding;
+    bool resolved;
+    bool applied;
+
+    Entry() : next(nullptr), line(nullptr), resolved(false), applied(false) {}
+  };
+
+  Entry* head_;
+  Entry* tail_;
+  size_t count_;
+  sl_scope_t scope_;
+  SL_ChangeSetAlloc alloc_;
+  SL_ChangeSetFree free_;
+  ISaveableSettingHost* resolved_root_;
+  bool stage_failed_;
+
+  static const char* value_in_line(const char* line) {
+    if (!line) return nullptr;
+    const char* equals = strchr(line, '=');
+    return equals ? equals + 1 : nullptr;
+  }
+
+  bool resolve_entry(ISaveableSettingHost* root, Entry* entry) {
+    if (entry->resolved) return entry->binding.owner != nullptr;
+    entry->resolved = true;
+    const char* equals = strchr(entry->line, '=');
+    if (!equals) return false;
+    size_t path_length = (size_t)(equals - entry->line);
+    if (path_length == 0 || path_length >= SL_MAX_LINE) return false;
+    char path[SL_MAX_LINE];
+    memcpy(path, entry->line, path_length);
+    path[path_length] = '\0';
+    char* segments[32];
+    int segment_count = 1;
+    segments[0] = path;
+    for (char* cursor = path; *cursor; ++cursor) {
+      if (*cursor == '~') {
+        *cursor = '\0';
+        if (segment_count >= 32 || cursor[1] == '\0') return false;
+        segments[segment_count++] = cursor + 1;
+      }
+    }
+    if (segment_count > 1 && root->get_path_segment()[0]
+        && strcmp(root->get_path_segment(), segments[0]) == 0) {
+      ++segments[0];
+      for (int i = 1; i < segment_count; ++i) segments[i - 1] = segments[i];
+      --segment_count;
+    }
+    if (!root->resolve_change_binding(segments, segment_count, scope_, entry->binding)
+        || !entry->binding.owner || (!entry->binding.setting
+        && (!entry->binding.read_value || !entry->binding.write_value))) {
+      entry->binding = SL_ChangeBinding();
+      return false;
+    }
+    return true;
+  }
+
+  bool read_value(const SL_ChangeBinding& binding, char* output, size_t output_size) {
+    if (binding.setting) {
+      const char* line = binding.setting->get_line();
+      const char* value = value_in_line(line);
+      if (!value) return false;
+      size_t length = strlen(value);
+      if (length >= output_size) return false;
+      memcpy(output, value, length + 1);
+      return true;
+    }
+    return binding.read_value(binding.context, binding.token, output, output_size);
+  }
+
+  bool write_value(const SL_ChangeBinding& binding, const char* value) {
+    if (binding.setting) return binding.setting->parse_key_value(binding.setting->label, value);
+    return binding.write_value(binding.context, binding.token, value);
+  }
+
+  void remove_last() {
+    if (!tail_) return;
+    Entry* removed = tail_;
+    if (head_ == tail_) {
+      head_ = tail_ = nullptr;
+    } else {
+      Entry* previous = head_;
+      while (previous->next != tail_) previous = previous->next;
+      previous->next = nullptr;
+      tail_ = previous;
+    }
+    free_(removed->line);
+    removed->~Entry();
+    free_(removed);
+    --count_;
+  }
+
+  void reverse_entries() {
+    Entry* previous = nullptr;
+    Entry* current = head_;
+    tail_ = head_;
+    while (current) {
+      Entry* next = current->next;
+      current->next = previous;
+      previous = current;
+      current = next;
+    }
+    head_ = previous;
+  }
+
+  void reset_resolution(ISaveableSettingHost* root) {
+    if (resolved_root_ == root) return;
+    resolved_root_ = root;
+    for (Entry* entry = head_; entry; entry = entry->next) {
+      entry->binding = SL_ChangeBinding();
+      entry->resolved = false;
+      entry->applied = false;
+    }
+  }
+
+  static void stage_tree_line(const char* line, void* context) {
+    SL_ChangeSet* changes = static_cast<SL_ChangeSet*>(context);
+    if (!changes->stage_line(line)) changes->stage_failed_ = true;
+  }
+
+public:
+  explicit SL_ChangeSet(sl_scope_t scope = SL_SCOPE_ALL, SL_ChangeSetAlloc alloc = nullptr,
+      SL_ChangeSetFree dealloc = nullptr)
+      : head_(nullptr), tail_(nullptr), count_(0), scope_(scope),
+        alloc_(alloc && dealloc ? alloc : sl_changeset_default_alloc),
+        free_(alloc && dealloc ? dealloc : sl_changeset_default_free),
+        resolved_root_(nullptr), stage_failed_(false) {}
+
+  SL_ChangeSet(const SL_ChangeSet&) = delete;
+  SL_ChangeSet& operator=(const SL_ChangeSet&) = delete;
+
+  ~SL_ChangeSet() { clear(); }
+
+  size_t size() const { return count_; }
+  sl_scope_t scope() const { return scope_; }
+
+  void clear() {
+    Entry* entry = head_;
+    while (entry) {
+      Entry* next = entry->next;
+      free_(entry->line);
+      entry->~Entry();
+      free_(entry);
+      entry = next;
+    }
+    head_ = tail_ = nullptr;
+    count_ = 0;
+    resolved_root_ = nullptr;
+    stage_failed_ = false;
+  }
+
+  bool stage_line(const char* line) {
+    if (!line) return false;
+    while (*line == ' ' || *line == '\t') ++line;
+    if (!*line || *line == '#') return true;
+    size_t length = strlen(line);
+    while (length && (line[length - 1] == '\r' || line[length - 1] == '\n')) --length;
+    if (!length || length >= SL_MAX_LINE) return false;
+    void* entry_memory = alloc_(sizeof(Entry));
+    if (!entry_memory) return false;
+    Entry* entry = new (entry_memory) Entry();
+    entry->line = static_cast<char*>(alloc_(length + 1));
+    if (!entry->line) {
+      entry->~Entry();
+      free_(entry);
+      return false;
+    }
+    memcpy(entry->line, line, length);
+    entry->line[length] = '\0';
+    if (tail_) tail_->next = entry;
+    else head_ = entry;
+    tail_ = entry;
+    ++count_;
+    resolved_root_ = nullptr;
+    return true;
+  }
+
+  bool stage_buffer(const char* buffer) {
+    if (!buffer) return false;
+    bool ok = true;
+    const char* line = buffer;
+    while (*line) {
+      const char* end = strchr(line, '\n');
+      size_t length = end ? (size_t)(end - line) : strlen(line);
+      if (length >= SL_MAX_LINE) return false;
+      char copy[SL_MAX_LINE];
+      memcpy(copy, line, length);
+      copy[length] = '\0';
+      if (!stage_line(copy)) ok = false;
+      if (!end) break;
+      line = end + 1;
+    }
+    return ok;
+  }
+
+  bool stage_file(const char* path);
+  bool write_to_file(const char* path) const;
+
+  bool stage_linkedlist(const LinkedList<String>& lines) {
+    bool ok = true;
+    char line[SL_MAX_LINE];
+    for (size_t i = 0; i < lines.size(); ++i) {
+      lines.get(i).toCharArray(line, sizeof(line));
+      if (!stage_line(line)) ok = false;
+    }
+    return ok;
+  }
+
+  bool stage_tree(ISaveableSettingHost* root) {
+    if (!root) return false;
+    stage_failed_ = false;
+    char prefix[1] = {0};
+    root->save_recursive(prefix, 0, stage_tree_line, this, scope_);
+    return !stage_failed_;
+  }
+
+  SL_ChangePreview preview(ISaveableSettingHost* root) {
+    SL_ChangePreview result = {0, 0, 0};
+    if (!root) {
+      result.unresolved = count_;
+      return result;
+    }
+    reset_resolution(root);
+    for (Entry* entry = head_; entry; entry = entry->next) {
+      const char* staged_value = value_in_line(entry->line);
+      char current[SL_MAX_LINE];
+      if (!staged_value || !resolve_entry(root, entry)
+          || !read_value(entry->binding, current, sizeof(current))) {
+        ++result.unresolved;
+      } else if (strcmp(current, staged_value) == 0) {
+        ++result.unchanged;
+      } else {
+        ++result.changed;
+      }
+    }
+    return result;
+  }
+
+  bool apply(ISaveableSettingHost* root, SL_ChangeSet& undo) {
+    if (!root || &undo == this) return false;
+    undo.clear();
+    undo.scope_ = scope_;
+    reset_resolution(root);
+    bool ok = true;
+    for (Entry* entry = head_; entry; entry = entry->next) {
+      entry->applied = false;
+      const char* staged_value = value_in_line(entry->line);
+      char current[SL_MAX_LINE];
+      if (!staged_value || !resolve_entry(root, entry)
+          || !read_value(entry->binding, current, sizeof(current))) {
+        ok = false;
+        continue;
+      }
+      if (strcmp(current, staged_value) == 0) continue;
+      const char* equals = strchr(entry->line, '=');
+      size_t path_length = (size_t)(equals - entry->line);
+      char undo_line[SL_MAX_LINE];
+      int written = snprintf(undo_line, sizeof(undo_line), "%.*s=%s",
+          (int)path_length, entry->line, current);
+      if (written < 0 || (size_t)written >= sizeof(undo_line) || !undo.stage_line(undo_line)) {
+        ok = false;
+        continue;
+      }
+      if (!write_value(entry->binding, staged_value)) {
+        undo.remove_last();
+        ok = false;
+        continue;
+      }
+      entry->applied = true;
+    }
+    undo.reverse_entries();
+    for (Entry* entry = head_; entry; entry = entry->next) {
+      if (!entry->applied || !entry->binding.owner) continue;
+      bool already_notified = false;
+      for (Entry* previous = head_; previous != entry; previous = previous->next) {
+        if (previous->applied && previous->binding.owner == entry->binding.owner) {
+          already_notified = true;
+          break;
+        }
+      }
+      if (!already_notified) entry->binding.owner->on_after_load();
+    }
+    return ok;
+  }
+
+  void write_lines(SL_ChangeSetOutput output, void* context) const {
+    if (!output) return;
+    for (Entry* entry = head_; entry; entry = entry->next) output(entry->line, context);
+  }
+
+  bool write_to_linkedlist(LinkedList<String>& lines) const {
+    for (Entry* entry = head_; entry; entry = entry->next) lines.add(String(entry->line));
+    return true;
+  }
 };
 
 // ---------------------------------------------------------------------------
@@ -706,6 +1063,8 @@ bool sl_parse_line_buffer(char* linebuf, sl_scope_t scope = SL_SCOPE_ALL);
 // scope: limits which settings are visited; defaults to SL_SCOPE_ALL (all settings).
 bool sl_load_from_file(const char* path, sl_scope_t scope = SL_SCOPE_ALL);
 bool sl_load_from_linkedlist(const char* path, const LinkedList<String>& lines, sl_scope_t scope = SL_SCOPE_ALL);
+bool sl_load_from_file_into(ISaveableSettingHost* root, const char* path, sl_scope_t scope = SL_SCOPE_ALL);
+bool sl_load_from_linkedlist_into(ISaveableSettingHost* root, const LinkedList<String>& lines, sl_scope_t scope = SL_SCOPE_ALL);
 bool sl_save_to_file(ISaveableSettingHost* root, const char* path, sl_scope_t scope = SL_SCOPE_ALL);
 
 // ---------------------------------------------------------------------------

@@ -81,6 +81,8 @@ sl_load_from_file("/save/slot0.txt");
 
 Both functions use `SL_ROOT` by default for load routing. Save takes an explicit root pointer so you can save subtrees independently.
 
+To load a saved subtree into a different host without changing `SL_ROOT`, use `sl_load_from_file_into(&target, path, scope)` or `sl_load_from_linkedlist_into(&target, lines, scope)`. Paths saved from a subtree are relative to that subtree: its own settings have no root segment, while descendants retain their child segments. The destination subtree must have matching child paths. Both loaders notify the destination tree after loading.
+
 An optional `scope` argument controls which settings are visited (see [Save Scopes](#save-scopes) below). Omitting it defaults to `SL_SCOPE_ALL`, which visits every setting — preserving backward compatibility.
 
 ---

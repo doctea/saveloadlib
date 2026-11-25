@@ -9,6 +9,7 @@
 class SingleIntHost : public SHStorage<0, 1> {
 public:
     int value = 3;
+    int notifications = 0;
 
     SingleIntHost() {
         set_path_segment("single");
@@ -17,6 +18,8 @@ public:
     void setup_saveable_settings() override {
         register_setting(new LSaveableSetting<int>("value", "SingleIntHost", &value), SL_SCOPE_ALL);
     }
+
+    void on_after_load() override { ++notifications; }
 };
 
 class ScopeHost : public SHStorage<0, 1> {
@@ -138,6 +141,42 @@ void test_scope_filtering_on_load() {
     bool project_ok = load_path_line(&host, "project_only=99", SL_SCOPE_PROJECT);
     TEST_ASSERT_TRUE(project_ok);
     TEST_ASSERT_EQUAL_INT(99, host.value);
+}
+
+void test_changeset_preview_apply_undo() {
+    SingleIntHost host;
+    host.setup_saveable_settings();
+
+    SL_ChangeSet preview_set;
+    TEST_ASSERT_TRUE(preview_set.stage_line("single~value=42"));
+    TEST_ASSERT_TRUE(preview_set.stage_line("value=3"));
+    TEST_ASSERT_TRUE(preview_set.stage_line("missing=1"));
+    SL_ChangePreview preview = preview_set.preview(&host);
+    TEST_ASSERT_EQUAL_INT(1, preview.changed);
+    TEST_ASSERT_EQUAL_INT(1, preview.unchanged);
+    TEST_ASSERT_EQUAL_INT(1, preview.unresolved);
+    TEST_ASSERT_EQUAL_INT(3, host.value);
+
+    SL_ChangeSet changes;
+    SL_ChangeSet undo;
+    SL_ChangeSet redo;
+    TEST_ASSERT_TRUE(changes.stage_buffer("#snapshot\nsingle~value=42\n"));
+    TEST_ASSERT_TRUE(changes.apply(&host, undo));
+    TEST_ASSERT_EQUAL_INT(42, host.value);
+    TEST_ASSERT_EQUAL_INT(1, host.notifications);
+    TEST_ASSERT_EQUAL_INT(1, undo.size());
+
+    TEST_ASSERT_TRUE(undo.apply(&host, redo));
+    TEST_ASSERT_EQUAL_INT(3, host.value);
+    TEST_ASSERT_EQUAL_INT(2, host.notifications);
+    TEST_ASSERT_TRUE(redo.apply(&host, undo));
+    TEST_ASSERT_EQUAL_INT(42, host.value);
+
+    SL_ChangeSet saved;
+    TEST_ASSERT_TRUE(saved.stage_tree(&host));
+    SL_ChangePreview saved_preview = saved.preview(&host);
+    TEST_ASSERT_EQUAL_INT(0, saved_preview.changed);
+    TEST_ASSERT_EQUAL_INT(1, saved_preview.unchanged);
 }
 
 void test_three_level_nested_route_and_round_trip() {
@@ -704,6 +743,7 @@ int main(int argc, char** argv) {
     UNITY_BEGIN();
     RUN_TEST(test_lsaveable_round_trip);
     RUN_TEST(test_scope_filtering_on_load);
+    RUN_TEST(test_changeset_preview_apply_undo);
     RUN_TEST(test_three_level_nested_route_and_round_trip);
     RUN_TEST(test_multiple_settings_per_host);
     RUN_TEST(test_negative_value_round_trip);

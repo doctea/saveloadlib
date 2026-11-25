@@ -74,7 +74,7 @@ class TestSaveableObject : public SHStorage<0, 4> {  // 4 settings; no children
         // also change the parameters values, modulation, and ranges
         ParameterList *params = this->get_parameters();
         for (auto* p : *params) {
-            for (int i = 0 ; i < 3 ; i++) { // todo: find the correct define to use for number of modulation slots
+            for (int i = 0 ; i < MAX_SLOT_CONNECTIONS ; i++) {
                 p->connect_input(parameter_manager->getInputForIndex(random(0, parameter_manager->available_inputs->size())), random(0.0, 1.0));  // connect slot 0 to the first parameter input for testing
             }
             p->setRangeMinimumLimit(random(0.0, 0.25));

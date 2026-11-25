@@ -97,8 +97,8 @@ int sl_tokenise_inplace(char* left, char* segs[], int max_segs) {
   return count;
 }
 
-bool sl_parse_line_buffer(char* linebuf, sl_scope_t scope) {
-  if (!SL_ROOT) 
+static bool sl_parse_line_buffer_into(ISaveableSettingHost* root, char* linebuf, sl_scope_t scope) {
+  if (!root)
     return false;
 
   size_t L = strlen(linebuf);
@@ -126,16 +126,21 @@ bool sl_parse_line_buffer(char* linebuf, sl_scope_t scope) {
   int seg_count = sl_tokenise_inplace(left, segs, MAX_SEGS);
   if (seg_count <= 0) return false;
   
-  if (SL_ROOT->path_segment && strcmp(SL_ROOT->path_segment, segs[0]) == 0) {
-    return SL_ROOT->load_line(segs + 1, seg_count - 1, value, scope);
+  if (seg_count > 1 && root->path_segment && strcmp(root->path_segment, segs[0]) == 0) {
+    return root->load_line(segs + 1, seg_count - 1, value, scope);
   } else {
-    return SL_ROOT->load_line(segs, seg_count, value, scope);
+    return root->load_line(segs, seg_count, value, scope);
   }
+}
+
+bool sl_parse_line_buffer(char* linebuf, sl_scope_t scope) {
+  return sl_parse_line_buffer_into(SL_ROOT, linebuf, scope);
 }
 
 // Arduino SD/LittleFS streaming loader.
 // scope: only settings whose mask intersects scope are applied.
-bool sl_load_from_file(const char* path, sl_scope_t scope) {
+bool sl_load_from_file_into(ISaveableSettingHost* root, const char* path, sl_scope_t scope) {
+  if (!root || !path) return false;
   char linebuf[SL_MAX_LINE];
 #if defined(ENABLE_SD)
   File f = SD.open(path, FILE_READ);
@@ -166,11 +171,11 @@ bool sl_load_from_file(const char* path, sl_scope_t scope) {
         if (len > 0 && len < SL_MAX_LINE) {
           memcpy(linebuf, p, len);
           linebuf[len] = '\0';
-          sl_parse_line_buffer(linebuf, scope);
+          sl_parse_line_buffer_into(root, linebuf, scope);
         }
         p = nl ? nl + 1 : end;
       }
-      if (SL_ROOT) sl_notify_after_load(SL_ROOT);
+      sl_notify_after_load(root);
       return true;
     }
     // File too large for buffer — fall through to streaming path.
@@ -182,22 +187,94 @@ bool sl_load_from_file(const char* path, sl_scope_t scope) {
   while (f.available()) {
     size_t n = f.readBytesUntil('\n', linebuf, sizeof(linebuf) - 1);
     linebuf[n] = '\0';
-    sl_parse_line_buffer(linebuf, scope);
+    sl_parse_line_buffer_into(root, linebuf, scope);
   }
   f.close();
-  if (SL_ROOT) sl_notify_after_load(SL_ROOT);
+  sl_notify_after_load(root);
   return true;
 }
 
+bool sl_load_from_file(const char* path, sl_scope_t scope) {
+  return sl_load_from_file_into(SL_ROOT, path, scope);
+}
+
 // LinkedList<String> loader (for testing with in-memory data, or from other sources like Serial)
-bool sl_load_from_linkedlist(const char* path, const LinkedList<String>& lines, sl_scope_t scope) {
+bool sl_load_from_linkedlist_into(ISaveableSettingHost* root, const LinkedList<String>& lines, sl_scope_t scope) {
+  if (!root) return false;
   char linebuf[SL_MAX_LINE];
   for (size_t i = 0; i < lines.size(); i++) {
     String line = lines.get(i);
     line.toCharArray(linebuf, sizeof(linebuf));
-    sl_parse_line_buffer(linebuf, scope);
+    sl_parse_line_buffer_into(root, linebuf, scope);
   }
-  if (SL_ROOT) sl_notify_after_load(SL_ROOT);
+  sl_notify_after_load(root);
+  return true;
+}
+
+bool sl_load_from_linkedlist(const char* path, const LinkedList<String>& lines, sl_scope_t scope) {
+  return sl_load_from_linkedlist_into(SL_ROOT, lines, scope);
+}
+
+bool SL_ChangeSet::stage_file(const char* path) {
+  if (!path) return false;
+#if defined(ENABLE_SD)
+  File f = SD.open(path, FILE_READ);
+#elif defined(ENABLE_LITTLEFS)
+  File f = LittleFS.open(path, "r");
+#else
+  return false;
+#endif
+  if (!f) return false;
+
+  if (sl_file_read_buf && sl_file_read_buf_size > 0) {
+    size_t file_size = (size_t)f.size();
+    if (file_size > 0 && file_size < sl_file_read_buf_size) {
+      size_t got = f.read((uint8_t*)sl_file_read_buf, file_size);
+      f.close();
+      if (got != file_size) return false;
+      sl_file_read_buf[got] = '\0';
+      return stage_buffer(sl_file_read_buf);
+    }
+  }
+
+  char file_line[SL_MAX_LINE];
+  bool ok = true;
+  while (f.available()) {
+    size_t length = f.readBytesUntil('\n', file_line, sizeof(file_line) - 1);
+    if (length == sizeof(file_line) - 1 && f.available()) {
+      f.close();
+      return false;
+    }
+    file_line[length] = '\0';
+    if (!stage_line(file_line)) ok = false;
+  }
+  f.close();
+  return ok;
+}
+
+bool SL_ChangeSet::write_to_file(const char* path) const {
+  if (!path) return false;
+#if defined(ENABLE_SD)
+  SD.remove(path);
+  File f = SD.open(path, FILE_WRITE);
+#elif defined(ENABLE_LITTLEFS)
+  File f = LittleFS.open(path, "w");
+#else
+  return false;
+#endif
+  if (!f) return false;
+  char header[128];
+  snprintf(header, sizeof(header), "#saveloadlib_version=" SL_LIB_VERSION);
+  if (f.println(header) == 0) { f.close(); return false; }
+  snprintf(header, sizeof(header), "#saveloadlib_format=" SL_FILE_FORMAT_VERSION_STR);
+  if (f.println(header) == 0) { f.close(); return false; }
+  snprintf(header, sizeof(header), "#saveloadlib_scope=0x%02X:%s",
+      (unsigned)scope_, sl_scope_to_string(scope_));
+  if (f.println(header) == 0) { f.close(); return false; }
+  for (Entry* entry = head_; entry; entry = entry->next) {
+    if (f.println(entry->line) == 0) { f.close(); return false; }
+  }
+  f.close();
   return true;
 }
 
