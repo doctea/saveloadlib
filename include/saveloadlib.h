@@ -1377,9 +1377,25 @@ public:
   }
 
   bool apply(ISaveableSettingHost* root, SL_ChangeSet& undo) {
-    if (!root || &undo == this) return false;
-    undo.clear();
-    undo.scope_ = scope_;
+    return apply_internal(root, &undo, nullptr);
+  }
+
+  bool apply_best_effort(ISaveableSettingHost* root, SL_ChangeSet& undo, bool& undo_complete) {
+    undo_complete = true;
+    return apply_internal(root, &undo, &undo_complete);
+  }
+
+  bool apply_without_undo(ISaveableSettingHost* root) {
+    return apply_internal(root, nullptr, nullptr);
+  }
+
+private:
+  bool apply_internal(ISaveableSettingHost* root, SL_ChangeSet* undo, bool* undo_complete) {
+    if (!root || undo == this) return false;
+    if (undo) {
+      undo->clear();
+      undo->scope_ = scope_;
+    }
     reset_resolution(root);
     bool ok = true;
     for (Entry* entry = head_; entry; entry = entry->next) {
@@ -1392,23 +1408,31 @@ public:
         continue;
       }
       if (strcmp(current, staged_value) == 0) continue;
-      const char* equals = strchr(entry->line, '=');
-      size_t path_length = (size_t)(equals - entry->line);
-      char undo_line[SL_MAX_LINE];
-      int written = snprintf(undo_line, sizeof(undo_line), "%.*s=%s",
-          (int)path_length, entry->line, current);
-      if (written < 0 || (size_t)written >= sizeof(undo_line) || !undo.stage_line(undo_line)) {
-        ok = false;
-        continue;
+      bool undo_recorded = false;
+      if (undo) {
+        const char* equals = strchr(entry->line, '=');
+        size_t path_length = (size_t)(equals - entry->line);
+        char undo_line[SL_MAX_LINE];
+        int written = snprintf(undo_line, sizeof(undo_line), "%.*s=%s",
+            (int)path_length, entry->line, current);
+        undo_recorded = written >= 0 && (size_t)written < sizeof(undo_line)
+            && undo->stage_line(undo_line);
+        if (!undo_recorded) {
+          if (!undo_complete) {
+            ok = false;
+            continue;
+          }
+          *undo_complete = false;
+        }
       }
       if (!write_value(entry->binding, staged_value)) {
-        undo.remove_last();
+        if (undo_recorded) undo->remove_last();
         ok = false;
         continue;
       }
       entry->applied = true;
     }
-    undo.reverse_entries();
+    if (undo) undo->reverse_entries();
     for (Entry* entry = head_; entry; entry = entry->next) {
       if (!entry->applied || !entry->binding.owner) continue;
       bool already_notified = false;
@@ -1423,6 +1447,7 @@ public:
     return ok;
   }
 
+public:
   bool apply_strict(ISaveableSettingHost* root) {
     if (!root) return false;
     struct Prepared {

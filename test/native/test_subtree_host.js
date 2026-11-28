@@ -144,7 +144,11 @@ struct IntSetting : SaveableSettingBase {
     int *value;
     IntSetting(const char *name, int *target) : value(target) { set_label_static(name); }
     const char *get_line() override { static char output[32]; std::snprintf(output, sizeof(output), "%s=%d", label, *value); return output; }
-    bool parse_key_value(const char *, const char *text) override { *value = std::atoi(text); return true; }
+    bool parse_key_value(const char *, const char *text) override {
+        if (std::strcmp(text, "reject") == 0) return false;
+        *value = std::atoi(text);
+        return true;
+    }
 };
 struct Leaf : SHStorage<0, 1> {
     int value = 0, notified = 0; IntSetting setting{"modslots", &value};
@@ -197,6 +201,27 @@ int main() {
     assert(changes_host.value == 3 && changes_host.notifications == 2);
     assert(redo.apply(&changes_host, undo));
     assert(changes_host.value == 42);
+    ChangeHost partial_host;
+    SL_ChangeSet partial, partial_undo(SL_SCOPE_ALL, limited_alloc, std::free);
+    assert(partial.stage_buffer("missing=1\\nsingle~value=45\\nsingle~value=reject\\nsingle~value=55\\n"));
+    bool partial_undo_complete = false;
+    assert(!partial.apply_best_effort(&partial_host, partial_undo, partial_undo_complete));
+    assert(partial_host.value == 55 && partial_host.notifications == 1);
+    assert(partial_undo_complete && partial_undo.size() == 2);
+    allocations_left = 0;
+    assert(partial_undo.apply_without_undo(&partial_host));
+    assert(partial_host.value == 3 && partial_host.notifications == 2);
+    assert(allocations_left == 0);
+    allocations_left = -1;
+    ChangeHost exhausted_host;
+    SL_ChangeSet exhausted_changes, exhausted_undo(SL_SCOPE_ALL, limited_alloc, std::free);
+    assert(exhausted_changes.stage_line("value=66"));
+    bool undo_complete = true;
+    allocations_left = 0;
+    assert(exhausted_changes.apply_best_effort(&exhausted_host, exhausted_undo, undo_complete));
+    assert(exhausted_host.value == 66 && exhausted_host.notifications == 1);
+    assert(!undo_complete && exhausted_undo.size() == 0);
+    allocations_left = -1;
     SL_ChangeSet saved;
     assert(saved.stage_tree(&changes_host));
     SL_ChangePreview saved_preview = saved.preview(&changes_host);
