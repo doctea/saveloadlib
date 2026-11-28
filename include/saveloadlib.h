@@ -6,6 +6,7 @@
 #include <new>
 #include <stdint.h>
 #include <stdlib.h>
+#include <utility>
 
 // Native test stubs may not provide a full Print type definition.
 // A forward declaration is enough for the Print& API declarations below.
@@ -165,6 +166,73 @@ static inline uint16_t sl_fnv1a_16(const char* s) {
 // Forward declaration: sl_label_intern() is defined later in this file
 static inline const char* sl_label_intern(const char* lbl);
 
+struct SL_SnapshotValue {
+  unsigned char* bytes = nullptr;
+  size_t capacity = 0;
+  size_t size = 0;
+
+  template<typename Value>
+  bool set(const Value& value) {
+    if (!bytes || sizeof(Value) > capacity) return false;
+    memcpy(bytes, &value, sizeof(Value));
+    size = sizeof(Value);
+    return true;
+  }
+
+  template<typename Value>
+  Value get() const {
+    Value value{};
+    if (bytes && size >= sizeof(Value)) memcpy(&value, bytes, sizeof(Value));
+    return value;
+  }
+
+  bool set_bytes(const unsigned char* source, size_t source_size) {
+    if (!bytes || !source || source_size > capacity) return false;
+    memcpy(bytes, source, source_size);
+    size = source_size;
+    return true;
+  }
+};
+
+struct SL_PreparedValue {
+  unsigned char* bytes;
+  size_t capacity;
+  size_t size = 0;
+
+  template<typename Value> bool set(Value value) {
+    if (sizeof(value) > capacity) return false;
+    memcpy(bytes, &value, sizeof(value));
+    size = sizeof(value);
+    return true;
+  }
+
+  template<typename Value> Value get() const {
+    Value value;
+    memcpy(&value, bytes, sizeof(value));
+    return value;
+  }
+
+  bool set_hex_bytes(const char* text, size_t count) {
+    if (count > capacity || strlen(text) != count * 2) return false;
+    for (size_t index = 0; index < count; ++index) {
+      const int high = hex_digit(text[index * 2]);
+      const int low = hex_digit(text[index * 2 + 1]);
+      if (high < 0 || low < 0) return false;
+      bytes[index] = static_cast<unsigned char>((high << 4) | low);
+    }
+    size = count;
+    return true;
+  }
+
+private:
+  static int hex_digit(char digit) {
+    if (digit >= '0' && digit <= '9') return digit - '0';
+    if (digit >= 'a' && digit <= 'f') return digit - 'a' + 10;
+    if (digit >= 'A' && digit <= 'F') return digit - 'A' + 10;
+    return -1;
+  }
+};
+
 struct SaveableSettingBase {
   // 4-byte pointer instead of a 48-byte inline buffer.
   // Points to arena memory, heap memory, or a string literal — see set_label() / set_label_static().
@@ -221,6 +289,26 @@ struct SaveableSettingBase {
 
   virtual const char* get_line() = 0; // returns "key=value" or "value"
   virtual bool parse_key_value(const char* key, const char* value) = 0;
+  virtual bool prepare_value(const char*, SL_PreparedValue&) { return false; }
+  virtual void commit_prepared_value(const SL_PreparedValue&) {}
+
+  // Opt-in RAM snapshot interface.  Snapshot storage is caller-owned so Session
+  // baselines and clips can allocate it from their existing arena/PSRAM budget.
+  virtual bool capture_snapshot(SL_SnapshotValue&) { return false; }
+  virtual bool snapshot_matches(const SL_SnapshotValue&) const { return false; }
+  virtual bool snapshot_values_equal(const SL_SnapshotValue& first, const SL_SnapshotValue& second) const {
+    return first.size == second.size 
+          && first.bytes 
+          && second.bytes 
+          && memcmp(first.bytes, second.bytes, first.size) == 0;
+  }
+  virtual size_t snapshot_size() const { return 0; }
+  virtual bool snapshot_text(const SL_SnapshotValue&, char*, size_t) const { return false; }
+  virtual bool prepare_snapshot_value(const SL_SnapshotValue&, SL_PreparedValue&) { return false; }
+  virtual void commit_snapshot_value(const SL_PreparedValue& prepared) {
+    commit_prepared_value(prepared);
+  }
+
   virtual size_t heap_size() const { return sizeof(SaveableSettingBase); }
   virtual ~SaveableSettingBase() {}
 
@@ -590,6 +678,293 @@ inline bool ISaveableSettingHost::resolve_change_binding(char** segments, int se
 using SL_ChangeSetAlloc = void* (*)(size_t);
 using SL_ChangeSetFree = void (*)(void*);
 using SL_ChangeSetOutput = void (*)(const char*, void*);
+using SL_ChangeSetFilter = bool (*)(const char*, void*);
+using SL_SnapshotFilter = bool (*)(SaveableSettingBase*, void*);
+
+static inline void* sl_changeset_default_alloc(size_t size);
+static inline void sl_changeset_default_free(void* memory);
+
+struct SL_SnapshotEntry {
+  ISaveableSettingHost* owner;
+  SaveableSettingBase* setting;
+  unsigned char* bytes;
+  size_t size;
+};
+
+class SL_SnapshotSet {
+public:
+  SL_SnapshotEntry* entries;
+  size_t count;
+
+  explicit SL_SnapshotSet(SL_ChangeSetAlloc alloc = sl_changeset_default_alloc,
+      SL_ChangeSetFree free = sl_changeset_default_free)
+      : entries(nullptr), count(0), alloc_(alloc), free_(free), block_(nullptr), block_owner_(nullptr) {}
+
+  ~SL_SnapshotSet() { clear(); }
+
+  SL_SnapshotSet(const SL_SnapshotSet&) = delete;
+  SL_SnapshotSet& operator=(const SL_SnapshotSet&) = delete;
+
+  void clear() {
+    if (block_) free_(block_owner_);
+    block_owner_ = nullptr;
+    block_ = nullptr;
+    entries = nullptr;
+    count = 0;
+  }
+
+  size_t size() const { return count; }
+
+  bool capture_host(ISaveableSettingHost* root, sl_scope_t scope,
+      SL_SnapshotFilter filter = nullptr, void* filter_context = nullptr) {
+    clear();
+    if (!root) return false;
+
+    size_t needed_entries = 0;
+    size_t needed_bytes = 0;
+    if (!count_capture_entries(root, scope, filter, filter_context,
+        needed_entries, needed_bytes)) return false;
+
+    if (needed_entries == 0) return true;
+    if (needed_entries > SIZE_MAX / sizeof(SL_SnapshotEntry)) return false;
+    const size_t entry_bytes = needed_entries * sizeof(SL_SnapshotEntry);
+    if (needed_bytes > SIZE_MAX - entry_bytes) return false;
+    block_owner_ = alloc_(entry_bytes + needed_bytes);
+    if (!block_owner_) return false;
+    block_ = block_owner_;
+    entries = static_cast<SL_SnapshotEntry*>(block_owner_);
+
+    unsigned char* data = reinterpret_cast<unsigned char*>(block_owner_) + entry_bytes;
+    count = 0;
+    if (!fill_capture_entries(root, scope, filter, filter_context, data)) {
+      clear();
+      return false;
+    }
+    return true;
+  }
+
+  const SL_SnapshotEntry* find(ISaveableSettingHost* owner,
+      SaveableSettingBase* setting) const {
+    for (size_t index = 0; index < count; ++index)
+      if (entries[index].owner == owner && entries[index].setting == setting)
+        return &entries[index];
+    return nullptr;
+  }
+
+  bool replace_with_diff(const SL_SnapshotSet& baseline, const SL_SnapshotSet& live) {
+    clear();
+    if (!live.count) return true;
+
+    size_t changed_count = 0;
+    size_t changed_bytes = 0;
+    for (size_t index = 0; index < live.count; ++index) {
+      const SL_SnapshotEntry& current = live.entries[index];
+      const SL_SnapshotEntry* before = baseline.find(current.owner, current.setting);
+      SL_SnapshotValue before_snapshot{before ? before->bytes : nullptr,
+          before ? before->size : 0, before ? before->size : 0};
+      SL_SnapshotValue live_snapshot{current.bytes, current.size, current.size};
+      bool changed = !before || !current.setting->snapshot_values_equal(before_snapshot, live_snapshot);
+      if (changed) {
+        if (changed_count == SIZE_MAX || changed_bytes > SIZE_MAX - current.size) return false;
+        ++changed_count;
+        changed_bytes += current.size;
+      }
+    }
+    if (!changed_count) return true;
+
+    if (changed_count > SIZE_MAX / sizeof(SL_SnapshotEntry)) return false;
+    const size_t entry_bytes = changed_count * sizeof(SL_SnapshotEntry);
+    if (changed_bytes > SIZE_MAX - entry_bytes) return false;
+    block_owner_ = alloc_(entry_bytes + changed_bytes);
+    if (!block_owner_) return false;
+    block_ = block_owner_;
+    entries = static_cast<SL_SnapshotEntry*>(block_owner_);
+
+    unsigned char* data = reinterpret_cast<unsigned char*>(block_owner_) + entry_bytes;
+    count = 0;
+    for (size_t index = 0; index < live.count; ++index) {
+      const SL_SnapshotEntry& current = live.entries[index];
+      const SL_SnapshotEntry* before = baseline.find(current.owner, current.setting);
+      SL_SnapshotValue before_snapshot{before ? before->bytes : nullptr,
+          before ? before->size : 0, before ? before->size : 0};
+      SL_SnapshotValue live_snapshot{current.bytes, current.size, current.size};
+      if (before && current.setting->snapshot_values_equal(before_snapshot, live_snapshot)) continue;
+      entries[count] = current;
+      entries[count].bytes = data;
+      memcpy(data, current.bytes, current.size);
+      data += current.size;
+      ++count;
+    }
+    return true;
+  }
+
+  bool apply_strict() {
+    struct Prepared {
+      Prepared* next;
+      SL_ChangeBinding binding;
+      size_t size;
+      unsigned char* bytes() { return reinterpret_cast<unsigned char*>(this + 1); }
+    };
+
+    Prepared* head = nullptr;
+    Prepared** tail = &head;
+    for (size_t index = 0; index < count; ++index) {
+      SL_SnapshotEntry& entry = entries[index];
+      unsigned char prepared_storage[512];
+      SL_PreparedValue prepared{prepared_storage, sizeof(prepared_storage)};
+      SL_SnapshotValue snapshot{entry.bytes, entry.size, entry.size};
+      if (!entry.setting->prepare_snapshot_value(snapshot, prepared)) {
+        while (head) {
+          Prepared* removed = head;
+          head = head->next;
+          removed->~Prepared();
+          free_(removed);
+        }
+        return false;
+      }
+      void* memory = alloc_(sizeof(Prepared) + prepared.size);
+      if (!memory) {
+        while (head) {
+          Prepared* removed = head;
+          head = head->next;
+          removed->~Prepared();
+          free_(removed);
+        }
+        return false;
+      }
+      Prepared* item = new (memory) Prepared{nullptr, {}, prepared.size};
+      item->binding.owner = entry.owner;
+      item->binding.setting = entry.setting;
+      memcpy(item->bytes(), prepared.bytes, prepared.size);
+      *tail = item;
+      tail = &item->next;
+    }
+
+    bool ok = true;
+    for (Prepared* item = head; item; item = item->next)
+      item->binding.setting->commit_snapshot_value({item->bytes(), item->size, item->size});
+    for (Prepared* item = head; item; item = item->next) {
+      Prepared* previous = head;
+      while (previous != item && previous->binding.owner != item->binding.owner)
+        previous = previous->next;
+      if (previous == item) item->binding.owner->on_after_load();
+    }
+    while (head) {
+      Prepared* removed = head;
+      head = head->next;
+      removed->~Prepared();
+      free_(removed);
+    }
+    return ok;
+  }
+
+  bool replace_with_transition(const SL_SnapshotSet& baseline,
+      const SL_SnapshotSet* outgoing, const SL_SnapshotSet* incoming) {
+    clear();
+
+    size_t desired_count = 0;
+    size_t desired_bytes = 0;
+    if (incoming) {
+      for (size_t index = 0; index < incoming->count; ++index) {
+        ++desired_count;
+        desired_bytes += incoming->entries[index].size;
+      }
+    }
+
+    if (outgoing) {
+      for (size_t index = 0; index < outgoing->count; ++index) {
+        const SL_SnapshotEntry& old_entry = outgoing->entries[index];
+        if (incoming && incoming->find(old_entry.owner, old_entry.setting)) continue;
+        const SL_SnapshotEntry* base_entry = baseline.find(old_entry.owner, old_entry.setting);
+        if (!base_entry) continue;
+        ++desired_count;
+        desired_bytes += base_entry->size;
+      }
+    }
+
+    if (!desired_count) return true;
+    const size_t entry_bytes = desired_count * sizeof(SL_SnapshotEntry);
+    block_owner_ = alloc_(entry_bytes + desired_bytes);
+    if (!block_owner_) return false;
+    block_ = block_owner_;
+    entries = static_cast<SL_SnapshotEntry*>(block_owner_);
+
+    unsigned char* data = reinterpret_cast<unsigned char*>(block_owner_) + entry_bytes;
+    count = 0;
+    if (incoming) {
+      for (size_t index = 0; index < incoming->count; ++index) {
+        const SL_SnapshotEntry& selected = incoming->entries[index];
+        entries[count] = selected;
+        entries[count].bytes = data;
+        memcpy(data, selected.bytes, selected.size);
+        data += selected.size;
+        ++count;
+      }
+    }
+    if (outgoing) {
+      for (size_t index = 0; index < outgoing->count; ++index) {
+        const SL_SnapshotEntry& old_entry = outgoing->entries[index];
+        if (incoming && incoming->find(old_entry.owner, old_entry.setting)) continue;
+        const SL_SnapshotEntry* base_entry = baseline.find(old_entry.owner, old_entry.setting);
+        if (!base_entry) continue;
+        entries[count] = *base_entry;
+        entries[count].bytes = data;
+        memcpy(data, base_entry->bytes, base_entry->size);
+        data += base_entry->size;
+        ++count;
+      }
+    }
+    return true;
+  }
+
+private:
+  SL_ChangeSetAlloc alloc_;
+  SL_ChangeSetFree free_;
+  void* block_;
+  void* block_owner_;
+
+  bool count_capture_entries(ISaveableSettingHost* root, sl_scope_t scope,
+      SL_SnapshotFilter filter, void* filter_context,
+      size_t& needed_entries, size_t& needed_bytes, uint8_t depth = 0) {
+    if (!root || depth >= 32) return false;
+    for (uint8_t index = 0; index < root->setting_count; ++index) {
+      ISaveableSettingHost::SettingEntry& slot = root->settings[index];
+      SaveableSettingBase* setting = slot.setting;
+      if (!setting || !(slot.mask & scope) || (filter && !filter(setting, filter_context))) continue;
+      const size_t size = setting->snapshot_size();
+      if (!size) continue;
+      if (needed_entries == SIZE_MAX || needed_bytes > SIZE_MAX - size) return false;
+      ++needed_entries;
+      needed_bytes += size;
+    }
+    for (uint8_t index = 0; index < root->child_count; ++index)
+      if (!count_capture_entries(root->children[index].host, scope, filter,
+          filter_context, needed_entries, needed_bytes, depth + 1)) return false;
+    return true;
+  }
+
+  bool fill_capture_entries(ISaveableSettingHost* root, sl_scope_t scope,
+      SL_SnapshotFilter filter, void* filter_context,
+      unsigned char*& data, uint8_t depth = 0) {
+    if (!root || depth >= 32) return false;
+    for (uint8_t index = 0; index < root->setting_count; ++index) {
+      ISaveableSettingHost::SettingEntry& slot = root->settings[index];
+      SaveableSettingBase* setting = slot.setting;
+      if (!setting || !(slot.mask & scope) || (filter && !filter(setting, filter_context))) continue;
+      const size_t size = setting->snapshot_size();
+      if (!size) continue;
+      SL_SnapshotValue snapshot{data, size, 0};
+      if (!setting->capture_snapshot(snapshot)) return false;
+      entries[count] = {root, setting, data, snapshot.size};
+      data += size;
+      ++count;
+    }
+    for (uint8_t index = 0; index < root->child_count; ++index)
+      if (!fill_capture_entries(root->children[index].host, scope, filter,
+          filter_context, data, depth + 1)) return false;
+    return true;
+  }
+};
 
 struct SL_ChangePreview {
   size_t changed;
@@ -624,6 +999,31 @@ class SL_ChangeSet {
     if (!line) return nullptr;
     const char* equals = strchr(line, '=');
     return equals ? equals + 1 : nullptr;
+  }
+
+  static bool same_key(const char* first, const char* second) {
+    const char* first_equals = strchr(first, '=');
+    const char* second_equals = strchr(second, '=');
+    if (!first_equals || !second_equals) return false;
+    const size_t length = static_cast<size_t>(first_equals - first);
+    return length == static_cast<size_t>(second_equals - second)
+        && strncmp(first, second, length) == 0;
+  }
+
+  static bool valid_line(const char* line) {
+    const char* equals = strchr(line, '=');
+    if (!equals || equals == line) return false;
+    if (*line == '~' || equals[-1] == '~') return false;
+    for (const char* cursor = line; cursor < equals; ++cursor)
+      if (*cursor == '~' && cursor[1] == '~') return false;
+    return true;
+  }
+
+  const Entry* find_key(const char* line) const {
+    const Entry* match = nullptr;
+    for (const Entry* entry = head_; entry; entry = entry->next)
+      if (same_key(entry->line, line)) match = entry;
+    return match;
   }
 
   bool resolve_entry(ISaveableSettingHost* root, Entry* entry) {
@@ -725,12 +1125,14 @@ class SL_ChangeSet {
   }
 
 public:
-  explicit SL_ChangeSet(sl_scope_t scope = SL_SCOPE_ALL, SL_ChangeSetAlloc alloc = nullptr,
-      SL_ChangeSetFree dealloc = nullptr)
-      : head_(nullptr), tail_(nullptr), count_(0), scope_(scope),
-        alloc_(alloc && dealloc ? alloc : sl_changeset_default_alloc),
-        free_(alloc && dealloc ? dealloc : sl_changeset_default_free),
-        resolved_root_(nullptr), stage_failed_(false) {}
+  explicit SL_ChangeSet(
+    sl_scope_t scope = SL_SCOPE_ALL,
+    SL_ChangeSetAlloc alloc = nullptr,
+    SL_ChangeSetFree dealloc = nullptr
+  ) : head_(nullptr), tail_(nullptr), count_(0), scope_(scope),
+      alloc_(alloc && dealloc ? alloc : sl_changeset_default_alloc),
+      free_(alloc && dealloc ? dealloc : sl_changeset_default_free),
+      resolved_root_(nullptr), stage_failed_(false) {}
 
   SL_ChangeSet(const SL_ChangeSet&) = delete;
   SL_ChangeSet& operator=(const SL_ChangeSet&) = delete;
@@ -739,6 +1141,138 @@ public:
 
   size_t size() const { return count_; }
   sl_scope_t scope() const { return scope_; }
+
+  const char* line_at(size_t index) const {
+    Entry* entry = head_;
+    while (entry && index--) entry = entry->next;
+    return entry ? entry->line : nullptr;
+  }
+
+  void invalidate_resolution() {
+    resolved_root_ = nullptr;
+    for (Entry* entry = head_; entry; entry = entry->next) {
+      entry->binding = SL_ChangeBinding();
+      entry->resolved = entry->applied = false;
+    }
+  }
+
+  void swap(SL_ChangeSet& other) {
+    using std::swap;
+    swap(head_, other.head_);
+    swap(tail_, other.tail_);
+    swap(count_, other.count_);
+    swap(scope_, other.scope_);
+    swap(alloc_, other.alloc_);
+    swap(free_, other.free_);
+    swap(resolved_root_, other.resolved_root_);
+    swap(stage_failed_, other.stage_failed_);
+  }
+
+  // Replaces this set with current values that differ from baseline, excluding a filter if provided.
+  bool replace_with_diff(const SL_ChangeSet& baseline, const SL_ChangeSet& current,
+      SL_ChangeSetFilter eligible = nullptr, void* context = nullptr) {
+    if (baseline.scope_ != scope_ || current.scope_ != scope_) return false;
+    for (Entry* entry = baseline.head_; entry; entry = entry->next)
+      if (!valid_line(entry->line)) return false;
+    for (Entry* entry = current.head_; entry; entry = entry->next)
+      if (!valid_line(entry->line)) return false;
+
+    // One index entry per setting key avoids rescanning the baseline for every current line.
+    struct DiffSlot { Entry* baseline; Entry* current; };
+    size_t capacity = 1;
+    while (capacity <= baseline.count_)
+      capacity <<= 1;
+
+    if (capacity > static_cast<size_t>(-1) / sizeof(DiffSlot))
+      return false;
+
+    DiffSlot* index = static_cast<DiffSlot*>(alloc_(capacity * sizeof(DiffSlot)));
+
+    if (!index)
+      return false;
+
+    memset(index, 0, capacity * sizeof(DiffSlot));
+    auto key_hash = [](const char* line) {
+      uint32_t hash = 2166136261u;
+      while (*line && *line != '=')
+        hash = (hash ^ static_cast<uint8_t>(*line++)) * 16777619u;
+      return hash;
+    };
+    auto find_slot = [&](const char* line) -> DiffSlot* {
+      size_t slot = key_hash(line) & (capacity - 1);
+      for (size_t probes = 0; probes < capacity; ++probes) {
+        DiffSlot& candidate = index[slot];
+        if (!candidate.baseline || same_key(candidate.baseline->line, line))
+          return &candidate;
+        slot = (slot + 1) & (capacity - 1);
+      }
+      return nullptr;
+    };
+
+    bool ok = true;
+    // First pass: remember the baseline line for each key.
+    for (Entry* entry = baseline.head_; entry; entry = entry->next) {
+      DiffSlot* slot = find_slot(entry->line);
+      if (!slot) { ok = false; break; }
+      slot->baseline = entry;
+    }
+    // Second pass: locate current lines and apply the caller's eligibility filter.
+    for (Entry* entry = current.head_; entry && ok; entry = entry->next) {
+      DiffSlot* slot = find_slot(entry->line);
+      const bool include = !eligible || eligible(entry->line, context);
+      if (!slot || !slot->baseline) {
+        if (include) ok = false;
+        continue;
+      }
+      slot->current = include ? entry : nullptr;
+    }
+
+    // Final pass: stage only eligible keys whose live values changed.
+    SL_ChangeSet staged(scope_, alloc_, free_);
+    for (Entry* entry = current.head_; entry && ok; entry = entry->next) {
+      if (eligible && !eligible(entry->line, context)) continue;
+      DiffSlot* slot = find_slot(entry->line);
+      if (slot && slot->current == entry
+          && strcmp(value_in_line(entry->line), value_in_line(slot->baseline->line)) != 0
+          && !staged.stage_line(entry->line)
+      ) ok = false;
+    }
+    free_(index);
+    if (!ok) return false;
+    swap(staged);
+    return true;
+  }
+
+  // Builds a baseline-to-incoming transition, restoring outgoing keys that the incoming Clip omits.
+  bool replace_with_transition(
+    const SL_ChangeSet& baseline,
+    const SL_ChangeSet* outgoing,
+    const SL_ChangeSet* incoming
+  ) {
+    if (
+      baseline.scope_ != scope_
+      || (outgoing && outgoing->scope_ != scope_)
+      || (incoming && incoming->scope_ != scope_)
+    ) return false;
+
+    SL_ChangeSet staged(scope_, alloc_, free_);
+    // Restoring a lane first or switching Clips omits incoming keys to leave baseline values behind.
+    if (outgoing) {
+      for (const Entry* entry = outgoing->head_; entry; entry = entry->next) {
+        const Entry* original = baseline.find_key(entry->line);
+        if (!valid_line(entry->line) || !original) return false;
+        if ((!incoming || !incoming->find_key(entry->line)) && !staged.stage_line(original->line))
+          return false;
+      }
+    }
+    if (incoming) {
+      for (const Entry* entry = incoming->head_; entry; entry = entry->next)
+        if (!valid_line(entry->line) || !baseline.find_key(entry->line) || !staged.stage_line(entry->line))
+          return false;
+    }
+    swap(staged);
+    return true;
+  }
 
   void clear() {
     Entry* entry = head_;
@@ -885,6 +1419,70 @@ public:
         }
       }
       if (!already_notified) entry->binding.owner->on_after_load();
+    }
+    return ok;
+  }
+
+  bool apply_strict(ISaveableSettingHost* root) {
+    if (!root) return false;
+    struct Prepared {
+      Prepared* next;
+      SL_ChangeBinding* binding;
+      size_t size;
+      unsigned char* bytes() { return reinterpret_cast<unsigned char*>(this + 1); }
+    };
+    Prepared* head = nullptr;
+    Prepared** next = &head;
+    bool ok = true;
+    invalidate_resolution();
+    reset_resolution(root);
+    for (Entry* entry = head_; entry; entry = entry->next) {
+      const char* value = value_in_line(entry->line);
+      char current[SL_MAX_LINE];
+      if (!valid_line(entry->line) || !resolve_entry(root, entry)
+          || !read_value(entry->binding, current, sizeof(current))) {
+        ok = false;
+        break;
+      }
+      for (Entry* previous = head_; previous != entry; previous = previous->next) {
+        if (same_key(previous->line, entry->line) || (entry->binding.setting
+            && previous->binding.setting == entry->binding.setting)) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) break;
+      if (strcmp(value, current) == 0) continue;
+      unsigned char buffer[SL_MAX_LINE];
+      SL_PreparedValue prepared{buffer, sizeof(buffer)};
+      if (!entry->binding.setting || !entry->binding.setting->prepare_value(value, prepared)) {
+        ok = false;
+        break;
+      }
+      void* memory = alloc_(sizeof(Prepared) + prepared.size);
+      if (!memory) {
+        ok = false;
+        break;
+      }
+      *next = new (memory) Prepared{nullptr, &entry->binding, prepared.size};
+      memcpy((*next)->bytes(), prepared.bytes, prepared.size);
+      next = &(*next)->next;
+    }
+    if (ok) {
+      for (Prepared* item = head; item; item = item->next)
+        item->binding->setting->commit_prepared_value({item->bytes(), item->size, item->size});
+      for (Prepared* item = head; item; item = item->next) {
+        Prepared* previous = head;
+        while (previous != item && previous->binding->owner != item->binding->owner)
+          previous = previous->next;
+        if (previous == item) item->binding->owner->on_after_load();
+      }
+    }
+    while (head) {
+      Prepared* item = head;
+      head = item->next;
+      item->~Prepared();
+      free_(item);
     }
     return ok;
   }

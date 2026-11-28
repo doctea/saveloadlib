@@ -739,11 +739,85 @@ void test_deeply_nested_structure() {
     TEST_ASSERT_TRUE(lines.size() >= 3);  // Should have at least l2, l3, l4 values
 }
 
+void test_snapshot_set_host_capture_diff_and_restore() {
+    SingleIntHost host;
+    host.setup_saveable_settings();
+
+    SL_SnapshotSet baseline;
+    TEST_ASSERT_TRUE(baseline.capture_host(&host, SL_SCOPE_ALL));
+    TEST_ASSERT_EQUAL_UINT(1, baseline.size());
+
+    host.value = 42;
+    SL_SnapshotSet live;
+    TEST_ASSERT_TRUE(live.capture_host(&host, SL_SCOPE_ALL));
+
+    SL_SnapshotSet diff;
+    TEST_ASSERT_TRUE(diff.replace_with_diff(baseline, live));
+    TEST_ASSERT_EQUAL_UINT(1, diff.size());
+
+    host.value = 99;
+    TEST_ASSERT_TRUE(diff.apply_strict());
+    TEST_ASSERT_EQUAL_INT(42, host.value);
+
+    TEST_ASSERT_TRUE(baseline.apply_strict());
+    TEST_ASSERT_EQUAL_INT(3, host.value);
+}
+
+void test_direct_scalar_and_byte_array_snapshots() {
+    int value = 10;
+    int notifications = 0;
+    LSaveableSetting<int> setting(
+        "value", "SnapshotHost", &value,
+        [&notifications, &value](int next) { value = next; ++notifications; },
+        [&value]() -> int { return value; }
+    );
+
+    unsigned char scalar_storage[sizeof(int)] = {};
+    SL_SnapshotValue scalar_snapshot;
+    scalar_snapshot.bytes = scalar_storage;
+    scalar_snapshot.capacity = sizeof(scalar_storage);
+    TEST_ASSERT_TRUE(setting.capture_snapshot(scalar_snapshot));
+    TEST_ASSERT_TRUE(setting.snapshot_matches(scalar_snapshot));
+
+    setting.setter(42);
+    TEST_ASSERT_FALSE(setting.snapshot_matches(scalar_snapshot));
+
+    unsigned char prepared_storage[sizeof(int)] = {};
+    SL_PreparedValue prepared;
+    prepared.bytes = prepared_storage;
+    prepared.capacity = sizeof(prepared_storage);
+    TEST_ASSERT_TRUE(setting.prepare_snapshot_value(scalar_snapshot, prepared));
+    setting.commit_snapshot_value(prepared);
+    TEST_ASSERT_EQUAL_INT(10, value);
+    TEST_ASSERT_EQUAL_INT(2, notifications);
+
+    uint8_t bytes[4] = {1, 2, 3, 4};
+    SaveableByteArraySetting<uint8_t> array_setting("bytes", "SnapshotHost", bytes, 4);
+    unsigned char array_storage[4] = {};
+    SL_SnapshotValue array_snapshot;
+    array_snapshot.bytes = array_storage;
+    array_snapshot.capacity = sizeof(array_storage);
+    TEST_ASSERT_TRUE(array_setting.capture_snapshot(array_snapshot));
+
+    bytes[0] = 9;
+    TEST_ASSERT_FALSE(array_setting.snapshot_matches(array_snapshot));
+
+    unsigned char array_prepared_storage[4] = {};
+    SL_PreparedValue array_prepared;
+    array_prepared.bytes = array_prepared_storage;
+    array_prepared.capacity = sizeof(array_prepared_storage);
+    TEST_ASSERT_TRUE(array_setting.prepare_snapshot_value(array_snapshot, array_prepared));
+    array_setting.commit_snapshot_value(array_prepared);
+    TEST_ASSERT_EQUAL_UINT8(1, bytes[0]);
+}
+
 int main(int argc, char** argv) {
     UNITY_BEGIN();
     RUN_TEST(test_lsaveable_round_trip);
     RUN_TEST(test_scope_filtering_on_load);
     RUN_TEST(test_changeset_preview_apply_undo);
+    RUN_TEST(test_snapshot_set_host_capture_diff_and_restore);
+    RUN_TEST(test_direct_scalar_and_byte_array_snapshots);
     RUN_TEST(test_three_level_nested_route_and_round_trip);
     RUN_TEST(test_multiple_settings_per_host);
     RUN_TEST(test_negative_value_round_trip);

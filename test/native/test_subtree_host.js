@@ -162,6 +162,15 @@ struct ChangeHost : SHStorage<0, 1> {
     ChangeHost() { set_path_segment("single"); register_setting(&setting, SL_SCOPE_ALL); }
     void on_after_load() override { ++notifications; }
 };
+static int allocations_left = -1;
+static void* limited_alloc(size_t size) {
+    if (allocations_left == 0) return nullptr;
+    if (allocations_left > 0) --allocations_left;
+    return std::malloc(size);
+}
+static bool exclude_locked(const char* line, void*) {
+    return std::strncmp(line, "locked=", 7) != 0;
+}
 int main() {
     Mixer source("Mixer One"), destination("Mixer Two"), unrelated("root");
     SL_ROOT = &unrelated; source.value = 2; source.leaf.value = 77;
@@ -192,6 +201,41 @@ int main() {
     assert(saved.stage_tree(&changes_host));
     SL_ChangePreview saved_preview = saved.preview(&changes_host);
     assert(saved_preview.changed == 0 && saved_preview.unchanged == 1);
+
+    SL_ChangeSet baseline, live, diff;
+    assert(baseline.stage_tree(&changes_host));
+    changes_host.value = 17;
+    assert(live.stage_tree(&changes_host));
+    assert(diff.replace_with_diff(baseline, live));
+    assert(diff.size() == 1 && changes_host.value == 17);
+    assert(std::strcmp(diff.line_at(0), "value=17") == 0);
+    assert(diff.line_at(1) == nullptr);
+    assert(live.stage_line("value=42"));
+    assert(diff.replace_with_diff(baseline, live) && diff.size() == 0);
+    assert(live.stage_line("value=18"));
+    assert(diff.replace_with_diff(baseline, live) && diff.size() == 1);
+    assert(std::strcmp(diff.line_at(0), "value=18") == 0);
+    assert(baseline.stage_line("locked=0") && live.stage_line("locked=1"));
+    assert(diff.replace_with_diff(baseline, live, exclude_locked) && diff.size() == 1);
+    assert(live.stage_line("unknown=3"));
+    assert(!diff.replace_with_diff(baseline, live) && diff.size() == 1);
+    SL_ChangeSet malformed;
+    assert(malformed.stage_line("single~~value=4"));
+    assert(!diff.replace_with_diff(baseline, malformed) && diff.size() == 1);
+    for (int budget = 0; budget < 2; ++budget) {
+        allocations_left = -1;
+        SL_ChangeSet limited(SL_SCOPE_ALL, limited_alloc, std::free);
+        assert(limited.stage_line("retained=9"));
+        SL_ChangeSet new_live;
+        assert(new_live.stage_line("value=19"));
+        allocations_left = budget;
+        assert(!limited.replace_with_diff(baseline, new_live));
+        assert(limited.size() == 1 && std::strcmp(limited.line_at(0), "retained=9") == 0);
+    }
+    allocations_left = -1;
+    saved.invalidate_resolution();
+    changes_host.value = 42;
+    assert(saved.preview(&changes_host).unchanged == 1);
 
     SD.files["changeset"] = "#header\\nsingle~value=17\\n";
     char bulk_file_buffer[128];

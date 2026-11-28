@@ -3,6 +3,10 @@
 #include <Arduino.h>
 #include "saveloadlib.h" // SaveableSettingBase, ISaveableSettingHost, sl_fnv1a_16, etc.
 #include "functional-vlpp.h"
+#include <cerrno>
+#include <cmath>
+#include <limits>
+#include <type_traits>
 
 // ---------------------------------------------------------------------------
 // Minimal type traits (no std:: / <type_traits> required)
@@ -100,6 +104,57 @@ static inline void sl_format_to_buf(char* buf, size_t sz, const char* lbl, T v) 
 
 #endif // __cplusplus >= 201703L
 
+template<typename Value>
+static inline typename std::enable_if<std::is_integral<Value>::value, bool>::type
+sl_parse_prepared(const char* text, Value& result) {
+  char* end;
+  errno = 0;
+  if (std::is_signed<Value>::value) {
+    const long long value = strtoll(text, &end, 10);
+    if (errno || end == text || *end || value < (std::numeric_limits<Value>::min)()
+        || value > (std::numeric_limits<Value>::max)()) return false;
+    result = static_cast<Value>(value);
+  } else {
+    while (*text == ' ' || *text == '\t') ++text;
+    if (*text < '0' || *text > '9') return false;
+    const unsigned long long value = strtoull(text, &end, 10);
+    if (errno || end == text || *end || value > (std::numeric_limits<Value>::max)()) return false;
+    result = static_cast<Value>(value);
+  }
+  return true;
+}
+
+template<typename Value>
+static inline typename std::enable_if<std::is_floating_point<Value>::value, bool>::type
+sl_parse_prepared(const char* text, Value& result) {
+  char* end;
+  errno = 0;
+  const double value = strtod(text, &end);
+  if (errno || end == text || *end || !std::isfinite(value)
+      || std::fabs(value) > (std::numeric_limits<Value>::max)()) return false;
+  result = static_cast<Value>(value);
+  return true;
+}
+
+template<typename Value>
+static inline typename std::enable_if<std::is_enum<Value>::value, bool>::type
+sl_parse_prepared(const char* text, Value& result) {
+  typename std::underlying_type<Value>::type value;
+  if (!sl_parse_prepared(text, value)) return false;
+  result = static_cast<Value>(value);
+  return true;
+}
+
+template<typename Value>
+static inline typename std::enable_if<!std::is_arithmetic<Value>::value && !std::is_enum<Value>::value, bool>::type
+sl_parse_prepared(const char*, Value&) { return false; }
+
+template<typename Value>
+static inline bool sl_prepare_scalar(const char* text, SL_PreparedValue& prepared) {
+  Value value;
+  if (!sl_parse_prepared(text, value)) return false;
+  return prepared.set(value);
+}
 
 // callable validity helper (works for vl::Func and raw pointers)
 template<typename C>
@@ -174,6 +229,64 @@ public:
     return false;
   }
 
+  bool prepare_value(const char* value, SL_PreparedValue& prepared) override {
+    const bool can_recall = is_recall_enabled_func && target ? (target->*is_recall_enabled_func)() : recall_enabled;
+    return can_recall && ((setter_func && target) || variable) && sl_prepare_scalar<DataType>(value, prepared);
+  }
+
+  void commit_prepared_value(const SL_PreparedValue& prepared) override {
+    const DataType value = prepared.get<DataType>();
+    if (setter_func && target) (target->*setter_func)(value);
+    else *variable = value;
+  }
+
+  bool capture_snapshot(SL_SnapshotValue& snapshot) override {
+    DataType value{};
+    if (getter_func && target) 
+      value = (target->*getter_func)();
+    else if (variable) 
+      value = *variable;
+    else 
+      return false;
+    return snapshot.set(value);
+  }
+
+  bool snapshot_matches(const SL_SnapshotValue& snapshot) const override {
+    if (snapshot.size != sizeof(DataType)) return false;
+    DataType live{};
+    if (getter_func && target) 
+      live = (target->*getter_func)();
+    else if 
+      (variable) live = *variable;
+    else 
+      return false;
+    return snapshot.get<DataType>() == live;
+  }
+
+  size_t snapshot_size() const override { return sizeof(DataType); }
+
+  bool snapshot_text(const SL_SnapshotValue& snapshot, char* output, size_t output_size) const override {
+    if (snapshot.size != sizeof(DataType) || !snapshot.bytes || !output || !output_size) return false;
+    sl_format_to_buf(output, output_size, label, snapshot.get<DataType>());
+    return true;
+  }
+
+  bool prepare_snapshot_value(const SL_SnapshotValue& snapshot, SL_PreparedValue& prepared) override {
+    const bool can_recall = is_recall_enabled_func && target
+        ? (target->*is_recall_enabled_func)() : recall_enabled;
+    if (
+        !can_recall 
+        || !((setter_func && target) 
+        || variable)
+        || snapshot.size != sizeof(DataType) 
+        || sizeof(DataType) > prepared.capacity
+      )
+        return false;
+    memcpy(prepared.bytes, snapshot.bytes, sizeof(DataType));
+    prepared.size = sizeof(DataType);
+    return true;
+  }
+
   virtual size_t heap_size() const override { return sizeof(SaveableSetting<TargetClass, DataType>); }
 
   void set_recall_enabled(bool s) {
@@ -229,6 +342,50 @@ public:
     return false;
   }
 
+  bool prepare_value(const char* value, SL_PreparedValue& prepared) override {
+    return recall_enabled && (setter || variable) && sl_prepare_scalar<DataType>(value, prepared);
+  }
+
+  void commit_prepared_value(const SL_PreparedValue& prepared) override {
+    const DataType value = prepared.get<DataType>();
+    if (setter) setter(value);
+    else if (variable) *variable = value;
+  }
+
+  bool capture_snapshot(SL_SnapshotValue& snapshot) override {
+    DataType value{};
+    if (sl_callable_valid(getter)) value = getter();
+    else if (variable) value = *variable;
+    else return false;
+    return snapshot.set(value);
+  }
+
+  bool snapshot_matches(const SL_SnapshotValue& snapshot) const override {
+    if (snapshot.size != sizeof(DataType)) return false;
+    DataType live{};
+    if (sl_callable_valid(getter)) live = getter();
+    else if (variable) live = *variable;
+    else return false;
+    return snapshot.get<DataType>() == live;
+  }
+
+  size_t snapshot_size() const override { return sizeof(DataType); }
+
+  bool snapshot_text(const SL_SnapshotValue& snapshot, char* output, size_t output_size) const override {
+    if (snapshot.size != sizeof(DataType) || !snapshot.bytes || !output || !output_size) return false;
+    sl_format_to_buf(output, output_size, label, snapshot.get<DataType>());
+    return true;
+  }
+
+  bool prepare_snapshot_value(const SL_SnapshotValue& snapshot, SL_PreparedValue& prepared) override {
+    if (!recall_enabled || !(setter || variable) || snapshot.size != sizeof(DataType)
+        || sizeof(DataType) > prepared.capacity)
+      return false;
+    memcpy(prepared.bytes, snapshot.bytes, sizeof(DataType));
+    prepared.size = sizeof(DataType);
+    return true;
+  }
+
   virtual size_t heap_size() const override { return sizeof(LSaveableSetting<DataType>); }
 
   void set_recall_enabled_fn(bool s) { recall_enabled = s; }
@@ -263,6 +420,40 @@ public:
     if (!recall_enabled) return false;
     if (variable) { *variable = sl_parse_from_cstr<DataType>(value); return true; }
     return false;
+  }
+
+  bool prepare_value(const char* value, SL_PreparedValue& prepared) override {
+    return recall_enabled && variable && sl_prepare_scalar<DataType>(value, prepared);
+  }
+
+  void commit_prepared_value(const SL_PreparedValue& prepared) override {
+    if (variable) *variable = prepared.get<DataType>();
+  }
+
+  bool capture_snapshot(SL_SnapshotValue& snapshot) override {
+    return variable && snapshot.set(*variable);
+  }
+
+  bool snapshot_matches(const SL_SnapshotValue& snapshot) const override {
+    return variable && snapshot.size == sizeof(DataType)
+        && snapshot.get<DataType>() == *variable;
+  }
+
+  size_t snapshot_size() const override { return sizeof(DataType); }
+
+  bool snapshot_text(const SL_SnapshotValue& snapshot, char* output, size_t output_size) const override {
+    if (snapshot.size != sizeof(DataType) || !snapshot.bytes || !output || !output_size) return false;
+    sl_format_to_buf(output, output_size, label, snapshot.get<DataType>());
+    return true;
+  }
+
+  bool prepare_snapshot_value(const SL_SnapshotValue& snapshot, SL_PreparedValue& prepared) override {
+    if (!recall_enabled || !variable || snapshot.size != sizeof(DataType)
+        || sizeof(DataType) > prepared.capacity)
+      return false;
+    memcpy(prepared.bytes, snapshot.bytes, sizeof(DataType));
+    prepared.size = sizeof(DataType);
+    return true;
   }
 
   virtual size_t heap_size() const override { return sizeof(VarSetting<DataType>); }
@@ -344,6 +535,61 @@ public:
     return false;
   }
 
+  bool capture_snapshot(SL_SnapshotValue& snapshot) override {
+    T1 v1{}; T2 v2{};
+    if (sl_callable_valid(getter1)) v1 = getter1();
+    else return false;
+    if (sl_callable_valid(getter2)) v2 = getter2();
+    else return false;
+    const size_t needed = sizeof(v1) + sizeof(v2);
+    if (!snapshot.bytes || needed > snapshot.capacity) return false;
+    memcpy(snapshot.bytes, &v1, sizeof(v1));
+    memcpy(snapshot.bytes + sizeof(v1), &v2, sizeof(v2));
+    snapshot.size = needed;
+    return true;
+  }
+
+  bool snapshot_matches(const SL_SnapshotValue& snapshot) const override {
+    if (snapshot.size != sizeof(T1) + sizeof(T2)) return false;
+    T1 v1{}; T2 v2{};
+    memcpy(&v1, snapshot.bytes, sizeof(v1));
+    memcpy(&v2, snapshot.bytes + sizeof(v1), sizeof(v2));
+    return (!sl_callable_valid(getter1) || v1 == getter1())
+        && (!sl_callable_valid(getter2) || v2 == getter2());
+  }
+
+  size_t snapshot_size() const override { return sizeof(T1) + sizeof(T2); }
+
+  bool snapshot_text(const SL_SnapshotValue& snapshot, char* output, size_t output_size) const override {
+    if (!snapshot.bytes || snapshot.size != sizeof(T1) + sizeof(T2)
+        || !output || !output_size) return false;
+    T1 v1{}; T2 v2{};
+    memcpy(&v1, snapshot.bytes, sizeof(v1));
+    memcpy(&v2, snapshot.bytes + sizeof(v1), sizeof(v2));
+    char text1[32], text2[32];
+    sl_format_to_buf(text1, sizeof(text1), "", v1);
+    sl_format_to_buf(text2, sizeof(text2), "", v2);
+    snprintf(output, output_size, "%s=%s,%s", label, text1 + 1, text2 + 1);
+    return true;
+  }
+
+  bool prepare_snapshot_value(const SL_SnapshotValue& snapshot, SL_PreparedValue& prepared) override {
+    const size_t needed = sizeof(T1) + sizeof(T2);
+    if (!recall_enabled || !sl_callable_valid(setter) || snapshot.size != needed
+        || needed > prepared.capacity)
+      return false;
+    memcpy(prepared.bytes, snapshot.bytes, needed);
+    prepared.size = needed;
+    return true;
+  }
+
+  void commit_snapshot_value(const SL_PreparedValue& prepared) override {
+    T1 v1{}; T2 v2{};
+    memcpy(&v1, prepared.bytes, sizeof(v1));
+    memcpy(&v2, prepared.bytes + sizeof(v1), sizeof(v2));
+    if (sl_callable_valid(setter)) setter(v1, v2);
+  }
+
   virtual size_t heap_size() const override { return sizeof(LSaveablePairSetting<T1, T2>); }
 
   void set_recall_enabled_fn(bool s) { recall_enabled = s; }
@@ -399,6 +645,51 @@ public:
         return true;
     }
 
+    bool capture_snapshot(SL_SnapshotValue& snapshot) override {
+        const size_t needed = static_cast<size_t>(count) * sizeof(T);
+        if (!data || needed > snapshot.capacity) return false;
+        return snapshot.set_bytes(reinterpret_cast<const unsigned char*>(data), needed);
+    }
+
+    bool snapshot_matches(const SL_SnapshotValue& snapshot) const override {
+        const size_t needed = static_cast<size_t>(count) * sizeof(T);
+        return data && snapshot.size == needed
+            && memcmp(data, snapshot.bytes, needed) == 0;
+    }
+
+    bool prepare_snapshot_value(const SL_SnapshotValue& snapshot, SL_PreparedValue& prepared) override {
+        const size_t needed = static_cast<size_t>(count) * sizeof(T);
+        if (!data || snapshot.size != needed || needed > prepared.capacity) return false;
+        memcpy(prepared.bytes, snapshot.bytes, needed);
+        prepared.size = needed;
+        return true;
+    }
+
+    void commit_snapshot_value(const SL_PreparedValue& prepared) override {
+        if (!data || prepared.size != static_cast<size_t>(count) * sizeof(T)) return;
+        memcpy(data, prepared.bytes, prepared.size);
+    }
+
+    size_t snapshot_size() const override {
+        return data ? static_cast<size_t>(count) * sizeof(T) : 0;
+    }
+
+    bool snapshot_text(const SL_SnapshotValue& snapshot, char* output, size_t output_size) const override {
+        const size_t needed = static_cast<size_t>(count) * sizeof(T);
+        if (!data || snapshot.size != needed || !snapshot.bytes || !output || !output_size) return false;
+        size_t used = snprintf(output, output_size, "%s=", label);
+        for (uint16_t index = 0; index < count && used < output_size - 1; ++index) {
+            T decoded{};
+            memcpy(&decoded, snapshot.bytes + index * sizeof(T), sizeof(T));
+            int value = static_cast<int>(decoded) + offset;
+            if (value < 0) value = 0;
+            if (value > 15) value = 15;
+            int written = snprintf(output + used, output_size - used, "%x", value & 0xf);
+            if (written > 0) used += static_cast<size_t>(written);
+        }
+        return true;
+    }
+
     virtual size_t heap_size() const override { return sizeof(SaveableNibbleArraySetting<T>); }
 };
 
@@ -432,6 +723,56 @@ public:
         for (uint16_t i = 0; i < count && value[i*2] && value[i*2+1]; i++) {
             char byte_str[3] = { value[i*2], value[i*2+1], '\0' };
             data[i] = (T)strtol(byte_str, nullptr, 16);
+        }
+        return true;
+    }
+
+    bool prepare_value(const char* value, SL_PreparedValue& prepared) override {
+      return data && prepared.set_hex_bytes(value, count);
+    }
+
+    void commit_prepared_value(const SL_PreparedValue& prepared) override {
+      for (uint16_t index = 0; index < count; ++index)
+        data[index] = static_cast<T>(prepared.bytes[index]);
+    }
+
+    bool capture_snapshot(SL_SnapshotValue& snapshot) override {
+        const size_t needed = static_cast<size_t>(count) * sizeof(T);
+        if (!data || needed > snapshot.capacity) return false;
+        return snapshot.set_bytes(reinterpret_cast<const unsigned char*>(data), needed);
+    }
+
+    bool snapshot_matches(const SL_SnapshotValue& snapshot) const override {
+        const size_t needed = static_cast<size_t>(count) * sizeof(T);
+        return data && snapshot.size == needed
+            && memcmp(data, snapshot.bytes, needed) == 0;
+    }
+
+    bool prepare_snapshot_value(const SL_SnapshotValue& snapshot, SL_PreparedValue& prepared) override {
+        const size_t needed = static_cast<size_t>(count) * sizeof(T);
+        if (!data || snapshot.size != needed || needed > prepared.capacity) return false;
+        memcpy(prepared.bytes, snapshot.bytes, needed);
+        prepared.size = needed;
+        return true;
+    }
+
+    void commit_snapshot_value(const SL_PreparedValue& prepared) override {
+        if (!data || prepared.size != static_cast<size_t>(count) * sizeof(T)) return;
+        memcpy(data, prepared.bytes, prepared.size);
+    }
+
+    size_t snapshot_size() const override {
+        return data ? static_cast<size_t>(count) * sizeof(T) : 0;
+    }
+
+    bool snapshot_text(const SL_SnapshotValue& snapshot, char* output, size_t output_size) const override {
+        const size_t needed = static_cast<size_t>(count) * sizeof(T);
+        if (!data || snapshot.size != needed || !snapshot.bytes || !output || !output_size) return false;
+        size_t used = snprintf(output, output_size, "%s=", label);
+        for (uint16_t index = 0; index < count && used < output_size - 2; ++index) {
+            unsigned char value = snapshot.bytes[index * sizeof(T)];
+            int written = snprintf(output + used, output_size - used, "%02x", value);
+            if (written > 0) used += static_cast<size_t>(written);
         }
         return true;
     }
