@@ -1,0 +1,382 @@
+// saveloadlib file loading and staged loading helpers.
+
+#if defined(ENABLE_SD) || defined(ENABLE_LITTLEFS)
+
+#include <Arduino.h>
+#include "shared_debug.h"
+#include "saveloadlib.h"
+
+static char*  sl_file_read_buf      = nullptr;
+static size_t sl_file_read_buf_size = 0;
+
+void sl_set_file_read_buffer(char* buf, size_t size) {
+  sl_file_read_buf = buf;
+  sl_file_read_buf_size = size;
+}
+
+int sl_tokenise_inplace(char* left, char* segs[], int max_segs) {
+  int count = 0;
+  char* p = left;
+  if (*p == '\0') return 0;
+  segs[count++] = p;
+  while (*p && count < max_segs) {
+    if (*p == '~') {
+      *p = '\0';
+      if (*(p + 1) != '\0') segs[count++] = p + 1;
+    }
+    ++p;
+  }
+  return count;
+}
+
+bool sl_parse_line_buffer_into(ISaveableSettingHost* root, char* linebuf, sl_scope_t scope) {
+  if (!root) return false;
+
+  size_t length = strlen(linebuf);
+  while (length && (linebuf[length - 1] == '\n' || linebuf[length - 1] == '\r')) {
+    linebuf[--length] = '\0';
+  }
+  if (length == 0 || linebuf[0] == '#') return false;
+
+  char* equals = strchr(linebuf, '=');
+  if (!equals) return false;
+
+  *equals = '\0';
+  char* segments[32];
+  int segment_count = sl_tokenise_inplace(linebuf, segments, 32);
+  if (segment_count <= 0) return false;
+
+  if (segment_count > 1 && root->path_segment
+      && strcmp(root->path_segment, segments[0]) == 0) {
+    return root->load_line(segments + 1, segment_count - 1, equals + 1, scope);
+  }
+  return root->load_line(segments, segment_count, equals + 1, scope);
+}
+
+SL_FileReadReport sl_read_file_lines(
+  const char* path,
+  SL_FileLineCallback callback,
+  void* context
+) {
+  SL_FileReadReport report = {false, false, false, false, 0, 0};
+  if (!path || !callback) return report;
+
+#if defined(ENABLE_SD)
+  File file = SD.open(path, FILE_READ);
+#elif defined(ENABLE_LITTLEFS)
+  File file = LittleFS.open(path, "r");
+#endif
+  if (!file) return report;
+
+  report.opened = true;
+  report.read_ok = true;
+  char line[SL_MAX_LINE + 1];
+
+  size_t file_size = (size_t)file.size();
+  if (sl_file_read_buf && sl_file_read_buf_size > 0
+      && file_size > 0 && file_size < sl_file_read_buf_size) {
+    size_t got = file.read((uint8_t*)sl_file_read_buf, file_size);
+    file.close();
+    report.bulk_read = true;
+    report.read_ok = got == file_size;
+
+    char* cursor = sl_file_read_buf;
+    char* end = sl_file_read_buf + got;
+    while (cursor < end) {
+      char* newline = (char*)memchr(cursor, '\n', (size_t)(end - cursor));
+			if (!newline && !report.read_ok) break;
+      size_t length = newline
+        ? (size_t)(newline - cursor)
+        : (size_t)(end - cursor);
+
+      if (length >= SL_MAX_LINE) {
+        ++report.oversized_lines;
+      } else {
+        memcpy(line, cursor, length);
+        line[length] = '\0';
+        ++report.lines_read;
+        if (!callback(line, context)) report.callback_failed = true;
+      }
+      cursor = newline ? newline + 1 : end;
+    }
+    return report;
+  }
+
+  while (file.available()) {
+    size_t line_start = (size_t)file.position();
+    size_t length = file.readBytesUntil('\n', line, SL_MAX_LINE);
+    size_t line_end = (size_t)file.position();
+    if (
+      line_end == line_start
+      || (length < SL_MAX_LINE
+        && line_end - line_start == length
+        && line_end != file_size)
+    ) {
+      report.read_ok = false;
+      break;
+    }
+    if (length >= SL_MAX_LINE) {
+      ++report.oversized_lines;
+      while (file.available()) {
+        size_t remaining = file.readBytesUntil('\n', line, SL_MAX_LINE);
+        if (remaining < SL_MAX_LINE) break;
+      }
+      continue;
+    }
+
+    line[length] = '\0';
+    ++report.lines_read;
+    if (!callback(line, context)) report.callback_failed = true;
+  }
+
+  if ((size_t)file.position() != file_size) report.read_ok = false;
+  file.close();
+  return report;
+}
+
+bool sl_parse_line_buffer(char* linebuf, sl_scope_t scope) {
+  return sl_parse_line_buffer_into(SL_ROOT, linebuf, scope);
+}
+
+static bool sl_load_legacy_line(char* line, void* context) {
+  SL_LegacyLoadContext* load = static_cast<SL_LegacyLoadContext*>(context);
+  sl_parse_line_buffer_into(load->root, line, load->scope);
+  return true;
+}
+
+bool sl_load_from_file_into(ISaveableSettingHost* root, const char* path, sl_scope_t scope) {
+  if (!root || !path) return false;
+  SL_LegacyLoadContext load = {root, scope};
+  SL_FileReadReport report = sl_read_file_lines(path, sl_load_legacy_line, &load);
+  if (!report.opened) return false;
+  sl_notify_after_load(root);
+  return report.read_ok;
+}
+
+bool sl_load_from_file(const char* path, sl_scope_t scope) {
+  return sl_load_from_file_into(SL_ROOT, path, scope);
+}
+
+bool sl_load_from_linkedlist_into(
+  ISaveableSettingHost* root,
+  const LinkedList<String>& lines,
+  sl_scope_t scope
+) {
+  if (!root) return false;
+  char linebuf[SL_MAX_LINE];
+  for (size_t i = 0; i < lines.size(); ++i) {
+    String line = lines.get(i);
+    line.toCharArray(linebuf, sizeof(linebuf));
+    sl_parse_line_buffer_into(root, linebuf, scope);
+  }
+  sl_notify_after_load(root);
+  return true;
+}
+
+bool sl_load_from_linkedlist(const char* path, const LinkedList<String>& lines, sl_scope_t scope) {
+  (void)path;
+  return sl_load_from_linkedlist_into(SL_ROOT, lines, scope);
+}
+
+static void sl_apply_best_effort_line(
+  ISaveableSettingHost* root,
+  char* line,
+  sl_scope_t scope,
+  SL_LoadReport& report,
+  SL_LoadOwnerSlot* owners,
+  size_t owner_capacity,
+  SL_LoadOwnerSlot*& first_owner,
+  SL_LoadOwnerSlot*& last_owner,
+  bool& started,
+  void (*before_apply)(void*),
+  void* context
+) {
+  while (*line == ' ' || *line == '\t') ++line;
+  size_t length = strlen(line);
+  while (length && line[length - 1] == '\r') line[--length] = '\0';
+  if (!length || *line == '#') return;
+
+  char* equals = strchr(line, '=');
+  if (!equals || equals == line || *line == '~' || equals[-1] == '~') {
+    ++report.failed;
+    return;
+  }
+
+  *equals = '\0';
+  char* segments[32];
+  int count = 1;
+  segments[0] = line;
+  for (char* cursor = line; *cursor; ++cursor) {
+    if (*cursor == '~') {
+      if (cursor[1] == '~' || count == 32) {
+        ++report.failed;
+        return;
+      }
+      *cursor = '\0';
+      segments[count++] = cursor + 1;
+    }
+  }
+
+  char** path = segments;
+  if (count > 1 && root->get_path_segment()[0]
+      && strcmp(root->get_path_segment(), segments[0]) == 0) {
+    ++path;
+    --count;
+  }
+
+  SL_ChangeBinding binding;
+  if (!root->resolve_change_binding(path, count, scope, binding) || !binding.owner
+      || (!binding.setting && (!binding.read_value || !binding.write_value))) {
+    ++report.failed;
+    ++report.unresolved;
+    return;
+  }
+
+  char current[SL_MAX_LINE];
+  if (binding.setting) {
+    const char* existing = binding.setting->get_line();
+    const char* existing_value = existing ? strchr(existing, '=') : nullptr;
+    if (!existing_value || strlen(existing_value + 1) >= sizeof(current)) {
+      ++report.failed;
+      return;
+    }
+    strcpy(current, existing_value + 1);
+  } else if (!binding.read_value(binding.context, binding.token, current, sizeof(current))) {
+    ++report.failed;
+    return;
+  }
+
+  const char* value = equals + 1;
+  if (strcmp(current, value) == 0) {
+    ++report.unchanged;
+    return;
+  }
+
+  size_t slot_index = (reinterpret_cast<uintptr_t>(binding.owner) >> 3) % owner_capacity;
+  size_t probes = 0;
+  while (owners[slot_index].owner && owners[slot_index].owner != binding.owner
+      && probes < owner_capacity) {
+    slot_index = (slot_index + 1) % owner_capacity;
+    ++probes;
+  }
+  if (probes == owner_capacity) {
+    report.owner_capacity_exceeded = true;
+    ++report.failed;
+    return;
+  }
+
+  if (!started) {
+    started = true;
+    if (before_apply) before_apply(context);
+  }
+
+  bool applied = binding.setting
+    ? binding.setting->parse_key_value(binding.setting->label, value)
+    : binding.write_value(binding.context, binding.token, value);
+  if (!applied) {
+    ++report.failed;
+    return;
+  }
+
+  SL_LoadOwnerSlot* slot = &owners[slot_index];
+  if (!slot->owner) {
+    slot->owner = binding.owner;
+    if (last_owner) last_owner->next = slot;
+    else first_owner = slot;
+    last_owner = slot;
+  }
+  ++report.applied;
+}
+
+struct SL_BestEffortLoadContext {
+  ISaveableSettingHost* root;
+  sl_scope_t scope;
+  SL_LoadReport* report;
+  SL_LoadOwnerSlot* owners;
+  size_t owner_capacity;
+  SL_LoadOwnerSlot* first_owner;
+  SL_LoadOwnerSlot* last_owner;
+  bool started;
+  void (*before_apply)(void*);
+  void* context;
+};
+
+static bool sl_apply_best_effort_line_callback(char* line, void* context) {
+  SL_BestEffortLoadContext* load = static_cast<SL_BestEffortLoadContext*>(context);
+  sl_apply_best_effort_line(load->root, line, load->scope, *load->report,
+      load->owners, load->owner_capacity, load->first_owner, load->last_owner,
+      load->started, load->before_apply, load->context);
+  return true;
+}
+
+SL_LoadReport sl_load_best_effort_from_file_into(
+  ISaveableSettingHost* root,
+  const char* path,
+  sl_scope_t scope,
+  SL_LoadOwnerSlot* owners,
+  size_t owner_capacity,
+  void (*before_apply)(void*),
+  void* context
+) {
+  SL_LoadReport report = {false, 0, 0, 0, 0, false, false, false};
+  if (!root || !path || !owners || !owner_capacity) return report;
+
+  memset(owners, 0, owner_capacity * sizeof(*owners));
+  SL_BestEffortLoadContext load = {
+    root, scope, &report, owners, owner_capacity,
+    nullptr, nullptr, false, before_apply, context
+  };
+  SL_FileReadReport file_report = sl_read_file_lines(path, sl_apply_best_effort_line_callback, &load);
+	report.opened = file_report.opened;
+  report.read_ok = file_report.opened && file_report.read_ok;
+  report.bulk_read = file_report.bulk_read;
+  report.failed += file_report.oversized_lines;
+
+  for (SL_LoadOwnerSlot* slot = load.first_owner; slot; slot = slot->next) {
+    slot->owner->on_after_load();
+  }
+  return report;
+}
+
+static bool sl_stage_change_line(char* line, void* context) {
+  return static_cast<SL_ChangeSet*>(context)->stage_line(line);
+}
+
+bool SL_ChangeSet::stage_file(const char* path) {
+  if (!path) return false;
+  clear();
+  SL_FileReadReport report = sl_read_file_lines(path, sl_stage_change_line, this);
+  return report.opened && report.read_ok && !report.callback_failed
+    && report.oversized_lines == 0;
+}
+
+bool SL_ChangeSet::write_to_file(const char* path) const {
+  if (!path) return false;
+#if defined(ENABLE_SD)
+  SD.remove(path);
+  File file = SD.open(path, FILE_WRITE);
+#elif defined(ENABLE_LITTLEFS)
+  LittleFS.remove(path);
+  File file = LittleFS.open(path, "w");
+#else
+  return false;
+#endif
+  if (!file) return false;
+
+  char header[128];
+  snprintf(header, sizeof(header), "#saveloadlib_version=" SL_LIB_VERSION);
+  if (file.println(header) == 0) { file.close(); return false; }
+  snprintf(header, sizeof(header), "#saveloadlib_format=" SL_FILE_FORMAT_VERSION_STR);
+  if (file.println(header) == 0) { file.close(); return false; }
+  snprintf(header, sizeof(header), "#saveloadlib_scope=0x%02X:%s",
+      (unsigned)scope_, sl_scope_to_string(scope_));
+  if (file.println(header) == 0) { file.close(); return false; }
+
+  for (Entry* entry = head_; entry; entry = entry->next) {
+    if (file.println(entry->line) == 0) { file.close(); return false; }
+  }
+  file.close();
+  return true;
+}
+
+#endif

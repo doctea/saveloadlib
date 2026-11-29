@@ -3,15 +3,20 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 
-const implementation = fs.readFileSync(path.join(__dirname, '../../src/saveloadlib.cpp'), 'utf8');
+const implementation = fs.readFileSync(path.join(__dirname, '../../src/sl_file_io.cpp'), 'utf8');
 const extract = expression => {
     const match = implementation.match(expression);
     if (!match) throw new Error(`Could not find ${expression}`);
     return match[0];
 };
-const parser = extract(/int sl_tokenise_inplace\([\s\S]*?(?=\/\/ Arduino SD\/LittleFS streaming loader\.)/);
-const loaders = extract(/bool sl_load_from_file_into\([\s\S]*?(?=bool SL_ChangeSet::stage_file)/);
-const changesetFileLoader = extract(/bool SL_ChangeSet::stage_file\([\s\S]*?(?=\/\/ File writer helper)/);
+const fileIoGlobals = extract(/static char\*  sl_file_read_buf[\s\S]*?(?=int sl_tokenise_inplace)/);
+const parser = extract(/int sl_tokenise_inplace\([\s\S]*?(?=bool sl_parse_line_buffer_into)/);
+const parseLine = extract(/bool sl_parse_line_buffer_into\([\s\S]*?(?=SL_FileReadReport sl_read_file_lines)/);
+const fileReader = extract(/SL_FileReadReport sl_read_file_lines\([\s\S]*?(?=static bool sl_load_legacy_line)/);
+const legacyLoaders = extract(/static bool sl_load_legacy_line\([\s\S]*?(?=bool sl_load_from_linkedlist_into)/);
+const linkedLoaders = extract(/bool sl_load_from_linkedlist_into\([\s\S]*?(?=static void sl_apply_best_effort_line)/);
+const directLoader = extract(/static void sl_apply_best_effort_line\([\s\S]*?(?=static bool sl_stage_change_line)/);
+const changesetFileLoader = extract(/static bool sl_stage_change_line\([\s\S]*$/).replace(/\n#endif\s*$/, '');
 const source = `
 #include <cassert>
 #include <cstdint>
@@ -23,6 +28,20 @@ const source = `
 #define FILE_READ 0
 #define SL_MAX_LINE 512
 using sl_scope_t = uint8_t;
+struct ISaveableSettingHost;
+struct SL_FileReadReport {
+    bool opened;
+    bool read_ok;
+    bool bulk_read;
+    bool callback_failed;
+    size_t lines_read;
+    size_t oversized_lines;
+};
+using SL_FileLineCallback = bool (*)(char*, void*);
+struct SL_LegacyLoadContext {
+    ISaveableSettingHost* root;
+    sl_scope_t scope;
+};
 struct String {
     std::string text;
     String(const char *value) : text(value) {}
@@ -42,6 +61,7 @@ struct ISaveableSettingHost {
         if (scope != 4 || count == 0) return false;
         std::string key = segments[0];
         for (int index = 1; index < count; ++index) key += std::string("~") + segments[index];
+        if (key == "missing" || std::strcmp(value, "reject") == 0) return false;
         loaded[key] = value;
         return true;
     }
@@ -53,6 +73,7 @@ struct File {
     size_t offset = 0;
     explicit operator bool() const { return data != nullptr; }
     size_t size() const { return data->size(); }
+    size_t position() const { return offset; }
     size_t read(uint8_t *buffer, size_t length) { std::memcpy(buffer, data->data(), length); offset += length; return length; }
     bool available() const { return offset < data->size(); }
     size_t readBytesUntil(char delimiter, char *buffer, size_t length) {
@@ -69,7 +90,10 @@ struct Storage {
 static char *sl_file_read_buf = nullptr;
 static size_t sl_file_read_buf_size = 0;
 ${parser}
-${loaders}
+${parseLine}
+${fileReader}
+${legacyLoaders}
+${linkedLoaders}
 int main() {
     ISaveableSettingHost global{"root"}, target{"other"};
     SL_ROOT = &global;
@@ -110,6 +134,8 @@ char sl_seg_pool[SL_SEG_POOL_SIZE], sl_label_pool[SL_LABEL_POOL_SIZE];
 uint16_t sl_seg_pool_used = 0, sl_label_pool_used = 0;
 static char *sl_file_read_buf = nullptr;
 static size_t sl_file_read_buf_size = 0;
+static size_t read_limit = static_cast<size_t>(-1);
+static size_t stream_limit = static_cast<size_t>(-1);
 void sl_notify_after_load(ISaveableSettingHost *root) {
     root->on_after_load();
     for (int index = 0; index < root->child_count; ++index) sl_notify_after_load(root->children[index].host);
@@ -121,8 +147,9 @@ struct File {
         : data(input), output(target), offset(position) {}
     explicit operator bool() const { return data != nullptr || output != nullptr; }
     size_t size() const { return data ? data->size() : 0; }
-    size_t read(uint8_t *buffer, size_t length) { std::memcpy(buffer, data->data(), length); offset += length; return length; }
-    bool available() const { return offset < data->size(); }
+    size_t read(uint8_t *buffer, size_t length) { if (length > read_limit) length = read_limit; std::memcpy(buffer, data->data(), length); offset += length; return length; }
+    size_t position() const { return offset; }
+    bool available() const { return offset < data->size() && offset < stream_limit; }
     size_t readBytesUntil(char delimiter, char *buffer, size_t length) {
         size_t used = 0; while (available() && used < length) { char value = (*data)[offset++]; if (value == delimiter) break; buffer[used++] = value; } return used;
     }
@@ -138,7 +165,11 @@ struct Storage {
     bool remove(const char *path) { return files.erase(path) != 0; }
 } SD;
 ${parser}
-${loaders}
+${parseLine}
+${fileReader}
+${legacyLoaders}
+${linkedLoaders}
+${directLoader}
 ${changesetFileLoader}
 struct IntSetting : SaveableSettingBase {
     int *value;
@@ -166,6 +197,25 @@ struct ChangeHost : SHStorage<0, 1> {
     ChangeHost() { set_path_segment("single"); register_setting(&setting, SL_SCOPE_ALL); }
     void on_after_load() override { ++notifications; }
 };
+struct DynamicHost : SHStorage<0, 0> {
+    int value = 0, notifications = 0;
+    DynamicHost() { set_path_segment("dynamic"); }
+    bool resolve_dynamic_change_binding(char** segments, int count, sl_scope_t scope, SL_ChangeBinding& binding) override {
+        if (count != 1 || std::strcmp(segments[0], "route") != 0 || !(scope & SL_SCOPE_SCENE)) return false;
+        binding.owner = this;
+        binding.context = this;
+        binding.read_value = [](void* context, uintptr_t, char* output, size_t capacity) {
+            std::snprintf(output, capacity, "%d", static_cast<DynamicHost*>(context)->value);
+            return true;
+        };
+        binding.write_value = [](void* context, uintptr_t, const char* text) {
+            static_cast<DynamicHost*>(context)->value = std::atoi(text);
+            return true;
+        };
+        return true;
+    }
+    void on_after_load() override { ++notifications; }
+};
 static int allocations_left = -1;
 static void* limited_alloc(size_t size) {
     if (allocations_left == 0) return nullptr;
@@ -175,7 +225,60 @@ static void* limited_alloc(size_t size) {
 static bool exclude_locked(const char* line, void*) {
     return std::strncmp(line, "locked=", 7) != 0;
 }
+static void before_load(void *context) { ++*static_cast<int *>(context); }
 int main() {
+    ChangeHost direct;
+    SL_LoadOwnerSlot owners[8];
+    char direct_buffer[2048];
+    SD.files["partial"] = "#header\\r\\n\\r\\nvalue=8\\nmissing=1\\nvalue=reject\\nvalue=12\\nvalue=12\\ninvalid\\n";
+    int before_count = 0;
+    sl_file_read_buf = direct_buffer; sl_file_read_buf_size = sizeof(direct_buffer);
+    SL_LoadReport report = sl_load_best_effort_from_file_into(&direct, "partial", SL_SCOPE_SCENE, owners, 8, before_load, &before_count);
+    assert(report.opened && report.read_ok && report.bulk_read && report.applied == 2 && report.unchanged == 1 && report.failed == 3 && report.unresolved == 1);
+    assert(direct.value == 12 && direct.notifications == 1 && before_count == 1);
+    sl_file_read_buf = nullptr; sl_file_read_buf_size = 0; direct.value = 3;
+    report = sl_load_best_effort_from_file_into(&direct, "partial", SL_SCOPE_SCENE, owners, 8, before_load, &before_count);
+    assert(report.read_ok && !report.bulk_read && report.applied == 2 && report.unchanged == 1 && report.failed == 3 && report.unresolved == 1);
+    assert(direct.value == 12 && direct.notifications == 2 && before_count == 2);
+    report = sl_load_best_effort_from_file_into(&direct, "missing", SL_SCOPE_SCENE, owners, 8, before_load, &before_count);
+    assert(!report.opened && !report.read_ok && report.applied == 0 && before_count == 2);
+    SD.files["empty"] = "#header\\n\\nvalue=12\\nmissing=1\\n";
+    report = sl_load_best_effort_from_file_into(&direct, "empty", SL_SCOPE_SCENE, owners, 8, before_load, &before_count);
+    assert(report.read_ok && report.unchanged == 1 && report.failed == 1 && before_count == 2 && direct.notifications == 2);
+    SD.files["long"] = std::string(SL_MAX_LINE + 5, 'x') + "\\nvalue=13\\n";
+    report = sl_load_best_effort_from_file_into(&direct, "long", SL_SCOPE_SCENE, owners, 8, before_load, &before_count);
+    assert(report.read_ok && report.failed == 1 && report.applied == 1 && direct.value == 13);
+    sl_file_read_buf = direct_buffer; sl_file_read_buf_size = sizeof(direct_buffer);
+    SD.files["short"] = "value=14\\nvalue=999\\n"; read_limit = strlen("value=14\\nvalue=9");
+    report = sl_load_best_effort_from_file_into(&direct, "short", SL_SCOPE_SCENE, owners, 8, before_load, &before_count);
+    assert(report.opened && !report.read_ok && report.applied == 1 && direct.value == 14);
+    read_limit = static_cast<size_t>(-1);
+    sl_file_read_buf = nullptr; sl_file_read_buf_size = 0;
+    SD.files["stream_short"] = "value=16\\nvalue=999\\n";
+    stream_limit = strlen("value=16\\nvalue=9");
+    report = sl_load_best_effort_from_file_into(&direct, "stream_short", SL_SCOPE_SCENE, owners, 8, before_load, &before_count);
+    assert(!report.read_ok && report.applied == 1 && direct.value == 16);
+    stream_limit = static_cast<size_t>(-1);
+    SD.files["no_newline"] = "value=19";
+    for (bool bulk : {false, true}) {
+        direct.value = 3;
+        sl_file_read_buf = bulk ? direct_buffer : nullptr;
+        sl_file_read_buf_size = bulk ? sizeof(direct_buffer) : 0;
+        report = sl_load_best_effort_from_file_into(&direct, "no_newline", SL_SCOPE_SCENE, owners, 8);
+        assert(report.opened && report.read_ok && report.bulk_read == bulk);
+        assert(report.applied == 1 && direct.value == 19);
+    }
+    DynamicHost dynamic;
+    SD.files["dynamic"] = "dynamic~route=7\\ndynamic~route=7\\n";
+    report = sl_load_best_effort_from_file_into(&dynamic, "dynamic", SL_SCOPE_SCENE, owners, 8, before_load, &before_count);
+    assert(report.read_ok && report.applied == 1 && report.unchanged == 1 && dynamic.value == 7 && dynamic.notifications == 1);
+    Mixer workspace_host("mix");
+    SD.files["owners"] = "Input Type=3\\nParameter~modslots=4\\n";
+    report = sl_load_best_effort_from_file_into(&workspace_host, "owners", SL_SCOPE_SCENE, owners, 1, nullptr, nullptr);
+    assert(report.read_ok && report.applied == 1 && report.failed == 1 && report.owner_capacity_exceeded);
+    assert(workspace_host.value == 3 && workspace_host.leaf.value == 0);
+    assert(workspace_host.notified == 1 && workspace_host.leaf.notified == 0);
+
     Mixer source("Mixer One"), destination("Mixer Two"), unrelated("root");
     SL_ROOT = &unrelated; source.value = 2; source.leaf.value = 77;
     LinkedList<String> lines; sl_save_to_linkedlist(&source, lines, SL_SCOPE_SCENE);
@@ -270,6 +373,10 @@ int main() {
     assert(from_bulk_file.stage_file("changeset"));
     SL_ChangePreview bulk_preview = from_bulk_file.preview(&changes_host);
     assert(bulk_preview.changed == 1 && changes_host.value == 42);
+    ChangeHost preloaded_destination;
+    assert(preloaded_destination.value == 3);
+    assert(from_bulk_file.apply_without_undo(&preloaded_destination));
+    assert(preloaded_destination.value == 17 && preloaded_destination.notifications == 1);
     sl_file_read_buf = nullptr;
     sl_file_read_buf_size = 0;
     SL_ChangeSet from_streamed_file;

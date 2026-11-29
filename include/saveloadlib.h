@@ -1680,13 +1680,53 @@ static inline void sl_save_to_linkedlist(ISaveableSettingHost* root, LinkedList<
 int sl_tokenise_inplace(char* left, char* segs[], int max_segs);
 // Parse one key=value line and route it into the tree.
 // scope: only slots whose mask intersects scope are applied; defaults to SL_SCOPE_ALL.
+struct SL_FileReadReport;
+struct SL_LegacyLoadContext;
+using SL_FileLineCallback = bool (*)(char*, void*);
 bool sl_parse_line_buffer(char* linebuf, sl_scope_t scope = SL_SCOPE_ALL);
+bool sl_parse_line_buffer_into(ISaveableSettingHost* root, char* linebuf, sl_scope_t scope);
+SL_FileReadReport sl_read_file_lines(const char* path, SL_FileLineCallback callback, void* context);
 
 // File IO helpers.
 // scope: limits which settings are visited; defaults to SL_SCOPE_ALL (all settings).
 bool sl_load_from_file(const char* path, sl_scope_t scope = SL_SCOPE_ALL);
 bool sl_load_from_linkedlist(const char* path, const LinkedList<String>& lines, sl_scope_t scope = SL_SCOPE_ALL);
 bool sl_load_from_file_into(ISaveableSettingHost* root, const char* path, sl_scope_t scope = SL_SCOPE_ALL);
+struct SL_LoadReport {
+  bool read_ok;
+  size_t applied;
+  size_t unchanged;
+  size_t failed;
+  size_t unresolved;
+  bool bulk_read;
+  bool owner_capacity_exceeded;
+  bool opened;
+};
+struct SL_FileReadReport {
+  bool opened;
+  bool read_ok;
+  bool bulk_read;
+  bool callback_failed;
+  size_t lines_read;
+  size_t oversized_lines;
+};
+struct SL_LegacyLoadContext {
+  ISaveableSettingHost* root;
+  sl_scope_t scope;
+};
+struct SL_LoadOwnerSlot {
+  ISaveableSettingHost* owner;
+  SL_LoadOwnerSlot* next;
+};
+SL_LoadReport sl_load_best_effort_from_file_into(
+  ISaveableSettingHost* root,
+  const char* path,
+  sl_scope_t scope,
+  SL_LoadOwnerSlot* owners,
+  size_t owner_capacity,
+  void (*before_apply)(void*) = nullptr,
+  void* context = nullptr
+);
 bool sl_load_from_linkedlist_into(ISaveableSettingHost* root, const LinkedList<String>& lines, sl_scope_t scope = SL_SCOPE_ALL);
 bool sl_save_to_file(ISaveableSettingHost* root, const char* path, sl_scope_t scope = SL_SCOPE_ALL);
 

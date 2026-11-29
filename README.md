@@ -85,6 +85,16 @@ To load a saved subtree into a different host without changing `SL_ROOT`, use `s
 
 An optional `scope` argument controls which settings are visited (see [Save Scopes](#save-scopes) below). Omitting it defaults to `SL_SCOPE_ALL`, which visits every setting — preserving backward compatibility.
 
+### Immediate and deferred loading
+
+`sl_load_best_effort_from_file_into()` applies valid changed entries immediately, continues after failures, and reports applied, unchanged, failed, and unresolved counts separately from file-open/read status. It uses caller-owned `SL_LoadOwnerSlot` workspace rather than allocating staged entries, and notifies only owners with successfully applied changes. Workspace exhaustion skips changes requiring additional owners and is reported. The optional `before_apply` callback runs once, immediately before the first write attempt.
+
+For preloading without changing live state, use `SL_ChangeSet::stage_file()`, check its result, then call `preview()` and later `apply()` or `apply_without_undo()`. General ChangeSet undo remains available; the immediate loader does not capture undo.
+
+Legacy file loading, direct loading, and ChangeSet staging share `sl_read_file_lines()` and the buffer registered with `sl_set_file_read_buffer()`. Files that do not fit stream line by line. Short reads report failure and discard incomplete trailing lines while preserving earlier complete entries; oversized lines are counted and skipped.
+
+File traversal, parsing, loaders, and ChangeSet file methods live in [src/sl_file_io.cpp](src/sl_file_io.cpp). Tree setup, tree saving, notifications, and diagnostics remain in [src/saveloadlib.cpp](src/saveloadlib.cpp).
+
 ---
 
 ## Registering Settings
