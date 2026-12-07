@@ -90,12 +90,16 @@ SL_FileReadReport sl_read_file_lines(
         : (size_t)(end - cursor);
 
       if (length >= SL_MAX_LINE) {
+        Serial_printf(F("Oversized line of length %d: %.*s\n"), (int)length, (int)length, cursor);
         ++report.oversized_lines;
       } else {
         memcpy(line, cursor, length);
         line[length] = '\0';
         ++report.lines_read;
-        if (!callback(line, context)) report.callback_failed = true;
+        if (!callback(line, context)) {
+          Serial_printf(F("Callback failed for line: %s\n"), line);
+          report.callback_failed = true;
+        }
       }
       cursor = newline ? newline + 1 : end;
     }
