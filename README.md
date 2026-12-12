@@ -168,9 +168,13 @@ Each registered setting slot carries a small bitmask (`sl_scope_t`) that identif
 | `SL_SCOPE_SYSTEM`  | `0x01` | Device-wide settings (MIDI channel, clock source, …) |
 | `SL_SCOPE_PROJECT` | `0x02` | Per-project / per-song settings |
 | `SL_SCOPE_SCENE`   | `0x04` | Per-scene settings |
+| `SL_SCOPE_ROUTING` | `0x08` | MIDI routing / connection matrix |
+| `SL_SCOPE_CLIP`    | `0x10` | Recalled by a clip or snapshot: the sound of one lane or device. Opt-in; add it alongside `SL_SCOPE_SCENE`. (`SL_SCOPE_SNAPSHOT` is the old name.) |
 | `SL_SCOPE_ALL`     | `0xFF` | **Default** — slot participates in every scope |
 
-Bits `0x08`–`0x80` are reserved for future levels.
+Bits `0x20`–`0x80` are reserved for future levels.
+
+**What to leave out of `SL_SCOPE_CLIP`:** anything a clip must not change when it is launched, such as lock state, modulation routing and parameter ranges. These stay `SL_SCOPE_SCENE` only.
 
 ### Tagging settings with a scope
 

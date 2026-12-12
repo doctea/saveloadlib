@@ -62,8 +62,15 @@ static constexpr sl_scope_t SL_SCOPE_SYSTEM  = 0x01;  // bit 0 — device-wide s
 static constexpr sl_scope_t SL_SCOPE_PROJECT = 0x02;  // bit 1 — project/song settings
 static constexpr sl_scope_t SL_SCOPE_SCENE = 0x04;  // bit 2 — per-scene settings
 static constexpr sl_scope_t SL_SCOPE_ROUTING = 0x08;  // bit 3 — MIDI routing / connection matrix
-static constexpr sl_scope_t SL_SCOPE_SNAPSHOT = 0x10;  // bit 4 — for more 'ephemeral' or 'performance' settings that we want to be able to save/load but don't necessarily want to be part of the regular scene/project settings; not included in SL_SCOPE_ALL since it's a bit more optional and use-case-specific than the others, and we might want to exclude it from bulk save/load operations by default
-// bits 4..7 reserved for future levels
+// bit 4 — recalled by a clip / snapshot: the sound of one lane or device, as
+// opposed to its wiring.  Opt-in: add it alongside SL_SCOPE_SCENE on settings
+// that a clip should bring back.  Leave it off things a clip must not touch
+// (lock state, modulation routing, parameter ranges).  Note SL_SCOPE_ALL (the
+// default mask) includes this bit too.
+static constexpr sl_scope_t SL_SCOPE_CLIP    = 0x10;
+// Old name for SL_SCOPE_CLIP, kept so existing code still builds.
+static constexpr sl_scope_t SL_SCOPE_SNAPSHOT = SL_SCOPE_CLIP;
+// bits 5..7 reserved for future levels
 static constexpr sl_scope_t SL_SCOPE_ALL     = 0xFF;  // default: slot belongs to every scope
 
 // ---------------------------------------------------------------------------
@@ -83,6 +90,7 @@ static const sl_scope_entry sl_scope_entries[] = {
     { SL_SCOPE_PROJECT, "SL_SCOPE_PROJECT" },
     { SL_SCOPE_SCENE,   "SL_SCOPE_SCENE"   },
     { SL_SCOPE_ROUTING, "SL_SCOPE_ROUTING" },
+    { SL_SCOPE_CLIP,    "SL_SCOPE_CLIP"    },
 };
 static constexpr size_t SL_SCOPE_ENTRY_COUNT = sizeof(sl_scope_entries) / sizeof(sl_scope_entries[0]);
 
