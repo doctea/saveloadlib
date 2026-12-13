@@ -265,6 +265,14 @@ public:
 
   size_t snapshot_size() const override { return sizeof(DataType); }
 
+  bool snapshot_from_text(const char* value, SL_SnapshotValue& snapshot) const override {
+    if (!value || !snapshot.bytes) return false;
+    SL_PreparedValue prepared{snapshot.bytes, snapshot.capacity};
+    if (!sl_prepare_scalar<DataType>(value, prepared)) return false;
+    snapshot.size = prepared.size;
+    return true;
+  }
+
   bool snapshot_text(const SL_SnapshotValue& snapshot, char* output, size_t output_size) const override {
     if (snapshot.size != sizeof(DataType) || !snapshot.bytes || !output || !output_size) return false;
     sl_format_to_buf(output, output_size, label, snapshot.get<DataType>());
@@ -371,6 +379,14 @@ public:
 
   size_t snapshot_size() const override { return sizeof(DataType); }
 
+  bool snapshot_from_text(const char* value, SL_SnapshotValue& snapshot) const override {
+    if (!value || !snapshot.bytes) return false;
+    SL_PreparedValue prepared{snapshot.bytes, snapshot.capacity};
+    if (!sl_prepare_scalar<DataType>(value, prepared)) return false;
+    snapshot.size = prepared.size;
+    return true;
+  }
+
   bool snapshot_text(const SL_SnapshotValue& snapshot, char* output, size_t output_size) const override {
     if (snapshot.size != sizeof(DataType) || !snapshot.bytes || !output || !output_size) return false;
     sl_format_to_buf(output, output_size, label, snapshot.get<DataType>());
@@ -440,6 +456,14 @@ public:
   }
 
   size_t snapshot_size() const override { return sizeof(DataType); }
+
+  bool snapshot_from_text(const char* value, SL_SnapshotValue& snapshot) const override {
+    if (!value || !snapshot.bytes) return false;
+    SL_PreparedValue prepared{snapshot.bytes, snapshot.capacity};
+    if (!sl_prepare_scalar<DataType>(value, prepared)) return false;
+    snapshot.size = prepared.size;
+    return true;
+  }
 
   bool snapshot_text(const SL_SnapshotValue& snapshot, char* output, size_t output_size) const override {
     if (snapshot.size != sizeof(DataType) || !snapshot.bytes || !output || !output_size) return false;
@@ -560,6 +584,24 @@ public:
 
   size_t snapshot_size() const override { return sizeof(T1) + sizeof(T2); }
 
+  bool snapshot_from_text(const char* value, SL_SnapshotValue& snapshot) const override {
+    const size_t needed = sizeof(T1) + sizeof(T2);
+    if (!value || !snapshot.bytes || needed > snapshot.capacity) return false;
+    const char* comma = strchr(value, ',');
+    if (!comma) return false;
+    char text1[32];
+    size_t length1 = (size_t)(comma - value);
+    if (length1 >= sizeof(text1)) return false;
+    memcpy(text1, value, length1);
+    text1[length1] = '\0';
+    const T1 v1 = sl_parse_from_cstr<T1>(text1);
+    const T2 v2 = sl_parse_from_cstr<T2>(comma + 1);
+    memcpy(snapshot.bytes, &v1, sizeof(v1));
+    memcpy(snapshot.bytes + sizeof(v1), &v2, sizeof(v2));
+    snapshot.size = needed;
+    return true;
+  }
+
   bool snapshot_text(const SL_SnapshotValue& snapshot, char* output, size_t output_size) const override {
     if (!snapshot.bytes || snapshot.size != sizeof(T1) + sizeof(T2)
         || !output || !output_size) return false;
@@ -674,6 +716,19 @@ public:
         return data ? static_cast<size_t>(count) * sizeof(T) : 0;
     }
 
+    bool snapshot_from_text(const char* value, SL_SnapshotValue& snapshot) const override {
+        const size_t needed = static_cast<size_t>(count) * sizeof(T);
+        if (!value || !snapshot.bytes || needed > snapshot.capacity) return false;
+        memset(snapshot.bytes, 0, needed);
+        for (uint16_t index = 0; index < count && value[index]; ++index) {
+            const char nibble[2] = { value[index], '\0' };
+            const T decoded = (T)((int)strtol(nibble, nullptr, 16) - offset);
+            memcpy(snapshot.bytes + index * sizeof(T), &decoded, sizeof(T));
+        }
+        snapshot.size = needed;
+        return true;
+    }
+
     bool snapshot_text(const SL_SnapshotValue& snapshot, char* output, size_t output_size) const override {
         const size_t needed = static_cast<size_t>(count) * sizeof(T);
         if (!data || snapshot.size != needed || !snapshot.bytes || !output || !output_size) return false;
@@ -763,6 +818,19 @@ public:
 
     size_t snapshot_size() const override {
         return data ? static_cast<size_t>(count) * sizeof(T) : 0;
+    }
+
+    bool snapshot_from_text(const char* value, SL_SnapshotValue& snapshot) const override {
+        const size_t needed = static_cast<size_t>(count) * sizeof(T);
+        if (!value || !snapshot.bytes || needed > snapshot.capacity) return false;
+        memset(snapshot.bytes, 0, needed);
+        for (uint16_t index = 0; index < count && value[index * 2] && value[index * 2 + 1]; ++index) {
+            const char byte_text[3] = { value[index * 2], value[index * 2 + 1], '\0' };
+            const T decoded = (T)strtol(byte_text, nullptr, 16);
+            memcpy(snapshot.bytes + index * sizeof(T), &decoded, sizeof(T));
+        }
+        snapshot.size = needed;
+        return true;
     }
 
     bool snapshot_text(const SL_SnapshotValue& snapshot, char* output, size_t output_size) const override {

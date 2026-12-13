@@ -312,6 +312,9 @@ struct SaveableSettingBase {
   }
   virtual size_t snapshot_size() const { return 0; }
   virtual bool snapshot_text(const SL_SnapshotValue&, char*, size_t) const { return false; }
+  // The other way: a value as text (as snapshot_text() or a saved file writes it, without the
+  // "label=") into snapshot bytes, without touching the live value. False if this type can't.
+  virtual bool snapshot_from_text(const char*, SL_SnapshotValue&) const { return false; }
   virtual bool prepare_snapshot_value(const SL_SnapshotValue&, SL_PreparedValue&) { return false; }
   virtual void commit_snapshot_value(const SL_PreparedValue& prepared) {
     commit_prepared_value(prepared);
@@ -759,6 +762,82 @@ public:
     return nullptr;
   }
 
+  // Write the snapshot as "path=value" lines, paths relative to root (as sl_save_to_file writes
+  // them from root), in tree order. Entries not under root are left out. False if a value can't
+  // be written as text.
+  bool write_lines(ISaveableSettingHost* root, SL_ChangeSetOutput output, void* context) const {
+    if (!root || !output) return false;
+    char prefix[SL_MAX_LABEL * 4] = "";
+    return write_lines_under(root, prefix, output, context, 0);
+  }
+
+  // Build a snapshot from "path=value" lines (paths relative to root, as write_lines() writes them),
+  // without touching the live settings. Lines whose setting isn't found under root in `scope`, or
+  // can't be read, are skipped and counted in `skipped`.
+  bool capture_text(ISaveableSettingHost* root, const char* const* lines, size_t line_count,
+      sl_scope_t scope, size_t* skipped = nullptr) {
+    clear();
+    if (skipped) *skipped = 0;
+    if (!root || (!lines && line_count)) return false;
+    size_t needed_entries = 0;
+    size_t needed_bytes = 0;
+    unsigned char scratch[SL_MAX_LINE];
+    for (size_t index = 0; index < line_count; ++index) {
+      SL_ChangeBinding binding;
+      const char* value = nullptr;
+      SL_SnapshotValue parsed{scratch, sizeof(scratch), 0};
+      if (
+        !resolve_text_line(root, lines[index], scope, binding, value)
+        || !binding.setting->snapshot_from_text(value, parsed)
+      ) {
+        if (lines[index] && lines[index][0] && lines[index][0] != '#' && skipped) ++*skipped;
+        continue;
+      }
+      ++needed_entries;
+      needed_bytes += parsed.size;
+    }
+    if (needed_entries == 0) return true;
+    const size_t entry_bytes = needed_entries * sizeof(SL_SnapshotEntry);
+    block_owner_ = alloc_(entry_bytes + needed_bytes);
+    if (!block_owner_) return false;
+    block_ = block_owner_;
+    entries = static_cast<SL_SnapshotEntry*>(block_owner_);
+    unsigned char* data = reinterpret_cast<unsigned char*>(block_owner_) + entry_bytes;
+    count = 0;
+    for (size_t index = 0; index < line_count && count < needed_entries; ++index) {
+      SL_ChangeBinding binding;
+      const char* value = nullptr;
+      if (!resolve_text_line(root, lines[index], scope, binding, value)) continue;
+      SL_SnapshotValue parsed{scratch, sizeof(scratch), 0};
+      if (!binding.setting->snapshot_from_text(value, parsed)) continue;
+      memcpy(data, scratch, parsed.size);
+      entries[count] = {binding.owner, binding.setting, data, parsed.size};
+      data += parsed.size;
+      ++count;
+    }
+    return true;
+  }
+
+  // Do the live settings still hold the captured values? Only entries whose slot is registered in
+  // `scope` are compared, e.g. to skip settings that change by themselves. No allocation.
+  bool matches_live(sl_scope_t scope = SL_SCOPE_ALL) const {
+    for (size_t index = 0; index < count; ++index) {
+      const SL_SnapshotEntry& entry = entries[index];
+      if (!entry.owner || !entry.setting) continue;
+      sl_scope_t mask = 0;
+      for (uint8_t slot = 0; slot < entry.owner->setting_count; ++slot) {
+        if (entry.owner->settings[slot].setting == entry.setting) {
+          mask = entry.owner->settings[slot].mask;
+          break;
+        }
+      }
+      if (!(mask & scope)) continue;
+      const SL_SnapshotValue captured{entry.bytes, entry.size, entry.size};
+      if (!entry.setting->snapshot_matches(captured)) return false;
+    }
+    return true;
+  }
+
   bool replace_with_diff(const SL_SnapshotSet& baseline, const SL_SnapshotSet& live) {
     clear();
     if (!live.count) return true;
@@ -930,6 +1009,61 @@ private:
   SL_ChangeSetFree free_;
   void* block_;
   void* block_owner_;
+
+  bool write_lines_under(ISaveableSettingHost* host, const char* prefix,
+      SL_ChangeSetOutput output, void* context, uint8_t depth) const {
+    if (!host || depth >= 32) return false;
+    bool ok = true;
+    char text[SL_MAX_LINE];
+    char line[SL_MAX_LINE];
+    for (uint8_t index = 0; index < host->setting_count; ++index) {
+      SaveableSettingBase* setting = host->settings[index].setting;
+      const SL_SnapshotEntry* entry = find(host, setting);
+      if (!entry) continue;
+      const SL_SnapshotValue value{entry->bytes, entry->size, entry->size};
+      if (!setting->snapshot_text(value, text, sizeof(text))) { ok = false; continue; }
+      const char* equals = strchr(text, '=');
+      const char* value_text = equals ? equals + 1 : text;
+      if (prefix[0]) snprintf(line, sizeof(line), "%s~%s=%s", prefix, setting->label, value_text);
+      else snprintf(line, sizeof(line), "%s=%s", setting->label, value_text);
+      output(line, context);
+    }
+    for (uint8_t index = 0; index < host->child_count; ++index) {
+      ISaveableSettingHost* child = host->children[index].host;
+      if (!child) continue;
+      char child_prefix[SL_MAX_LABEL * 4];
+      if (prefix[0]) snprintf(child_prefix, sizeof(child_prefix), "%s~%s", prefix, child->get_path_segment());
+      else snprintf(child_prefix, sizeof(child_prefix), "%s", child->get_path_segment());
+      if (!write_lines_under(child, child_prefix, output, context, depth + 1)) ok = false;
+    }
+    return ok;
+  }
+
+  // "a~b~label=value": the setting it names under root, and where its value starts.
+  static bool resolve_text_line(ISaveableSettingHost* root, const char* line, sl_scope_t scope,
+      SL_ChangeBinding& binding, const char*& value) {
+    if (!line || !*line || *line == '#') return false;
+    const char* equals = strchr(line, '=');
+    if (!equals || equals == line) return false;
+    const size_t path_length = (size_t)(equals - line);
+    if (path_length >= SL_MAX_LINE) return false;
+    char path[SL_MAX_LINE];
+    memcpy(path, line, path_length);
+    path[path_length] = '\0';
+    char* segments[32];
+    int segment_count = 1;
+    segments[0] = path;
+    for (char* cursor = path; *cursor; ++cursor) {
+      if (*cursor != '~') continue;
+      *cursor = '\0';
+      if (segment_count >= 32 || cursor[1] == '\0') return false;
+      segments[segment_count++] = cursor + 1;
+    }
+    if (!root->resolve_change_binding(segments, segment_count, scope, binding)
+        || !binding.owner || !binding.setting) return false;
+    value = equals + 1;
+    return true;
+  }
 
   bool count_capture_entries(ISaveableSettingHost* root, sl_scope_t scope,
       SL_SnapshotFilter filter, void* filter_context,

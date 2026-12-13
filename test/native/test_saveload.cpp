@@ -763,6 +763,114 @@ void test_snapshot_set_host_capture_diff_and_restore() {
     TEST_ASSERT_EQUAL_INT(3, host.value);
 }
 
+// one setting a scene saves too, one that only clips keep (like a variation that changes by itself)
+class ClipScopeHost : public SHStorage<1, 2> {
+public:
+    int sound = 1;
+    int evolving = 5;
+    ClipScopeHost() { set_path_segment("clip"); }
+    void setup_saveable_settings() override {
+        register_setting(new LSaveableSetting<int>("sound", "ClipScopeHost", &sound), SL_SCOPE_SCENE | SL_SCOPE_CLIP);
+        register_setting(new LSaveableSetting<int>("evolving", "ClipScopeHost", &evolving), SL_SCOPE_CLIP);
+    }
+};
+
+void test_snapshot_set_matches_live_by_scope() {
+    ClipScopeHost host;
+    host.setup_saveable_settings();
+
+    SL_SnapshotSet clip;
+    TEST_ASSERT_TRUE(clip.capture_host(&host, SL_SCOPE_CLIP));
+    TEST_ASSERT_EQUAL_UINT(2, clip.size());
+    TEST_ASSERT_TRUE(clip.matches_live());
+
+    // a clip-only setting changes: only noticed when it's in the scope asked about
+    host.evolving = 6;
+    TEST_ASSERT_FALSE(clip.matches_live());
+    TEST_ASSERT_TRUE(clip.matches_live(SL_SCOPE_SCENE));
+
+    // a scene setting changes: noticed
+    host.sound = 2;
+    TEST_ASSERT_FALSE(clip.matches_live(SL_SCOPE_SCENE));
+
+    // put back: matches again
+    TEST_ASSERT_TRUE(clip.apply_strict());
+    TEST_ASSERT_TRUE(clip.matches_live());
+}
+
+static void collect_snapshot_line(const char* line, void* context) {
+    static_cast<std::vector<std::string>*>(context)->push_back(line);
+}
+
+class TextChildHost : public SHStorage<0, 2> {
+public:
+    int value = 4;
+    uint8_t steps[4] = {1, 2, 3, 250};
+    TextChildHost() { set_path_segment("child"); }
+    void setup_saveable_settings() override {
+        register_setting(new LSaveableSetting<int>("val", "TextChildHost", &value), SL_SCOPE_ALL);
+        register_setting(new SaveableByteArraySetting<uint8_t>("steps", "TextChildHost", steps, 4), SL_SCOPE_ALL);
+    }
+};
+
+class TextRootHost : public SHStorage<1, 1> {
+public:
+    TextChildHost child;
+    int value = 2;
+    TextRootHost() { set_path_segment("root"); }
+    void setup_saveable_settings() override {
+        register_setting(new LSaveableSetting<int>("val", "TextRootHost", &value), SL_SCOPE_ALL);
+        child.setup_saveable_settings();
+        register_child(&child);
+    }
+};
+
+// a clip saved as text and read back: same paths as a save file, values restored only when applied
+void test_snapshot_set_text_round_trip() {
+    TextRootHost root;
+    root.setup_saveable_settings();
+
+    SL_SnapshotSet clip;
+    TEST_ASSERT_TRUE(clip.capture_host(&root, SL_SCOPE_ALL));
+    std::vector<std::string> lines;
+    TEST_ASSERT_TRUE(clip.write_lines(&root, collect_snapshot_line, &lines));
+    TEST_ASSERT_EQUAL_UINT(3, lines.size());
+    TEST_ASSERT_EQUAL_STRING("val=2", lines[0].c_str());
+    TEST_ASSERT_EQUAL_STRING("child~steps=010203fa", lines[2].c_str());
+
+    // the same lines as a save file of the tree would have
+    std::vector<std::string> saved;
+    char prefix[1] = {0};
+    root.save_recursive(prefix, 0, collect_line_cb, &saved, SL_SCOPE_ALL);
+    TEST_ASSERT_EQUAL_UINT(saved.size(), lines.size());
+    for (size_t index = 0; index < lines.size(); ++index)
+        TEST_ASSERT_EQUAL_STRING(saved[index].c_str(), lines[index].c_str());
+
+    // read back, plus a comment and a line for a setting that doesn't exist
+    root.value = 20;
+    root.child.value = 40;
+    root.child.steps[0] = 9;
+    std::vector<const char*> text;
+    text.push_back("# a comment");
+    for (const std::string& line : lines)
+        text.push_back(line.c_str());
+    text.push_back("child~gone=5");
+    SL_SnapshotSet loaded;
+    size_t skipped = 99;
+    TEST_ASSERT_TRUE(loaded.capture_text(&root, text.data(), text.size(), SL_SCOPE_ALL, &skipped));
+    TEST_ASSERT_EQUAL_UINT(3, loaded.size());
+    TEST_ASSERT_EQUAL_UINT(1, skipped);
+    TEST_ASSERT_EQUAL_INT(20, root.value);	// reading it back changed nothing live
+    TEST_ASSERT_FALSE(loaded.matches_live());
+
+    TEST_ASSERT_TRUE(loaded.apply_strict());
+    TEST_ASSERT_EQUAL_INT(2, root.value);
+    TEST_ASSERT_EQUAL_INT(4, root.child.value);
+    TEST_ASSERT_EQUAL_UINT8(1, root.child.steps[0]);
+    TEST_ASSERT_EQUAL_UINT8(250, root.child.steps[3]);
+    TEST_ASSERT_TRUE(clip.matches_live());
+}
+
 void test_direct_scalar_and_byte_array_snapshots() {
     int value = 10;
     int notifications = 0;
@@ -817,6 +925,8 @@ int main(int argc, char** argv) {
     RUN_TEST(test_scope_filtering_on_load);
     RUN_TEST(test_changeset_preview_apply_undo);
     RUN_TEST(test_snapshot_set_host_capture_diff_and_restore);
+    RUN_TEST(test_snapshot_set_matches_live_by_scope);
+    RUN_TEST(test_snapshot_set_text_round_trip);
     RUN_TEST(test_direct_scalar_and_byte_array_snapshots);
     RUN_TEST(test_three_level_nested_route_and_round_trip);
     RUN_TEST(test_multiple_settings_per_host);
