@@ -885,64 +885,77 @@ public:
     return true;
   }
 
+  // Applies every value, or none: each is prepared (checked and converted) first, and only if all of
+  // them prepare are they committed. Then on_after_load() runs once per owner, in order.
   bool apply_strict() {
-    struct Prepared {
-      Prepared* next;
-      SL_ChangeBinding binding;
-      size_t size;
-      unsigned char* bytes() { return reinterpret_cast<unsigned char*>(this + 1); }
-    };
+    if (!count) return true;
 
-    Prepared* head = nullptr;
-    Prepared** tail = &head;
+    struct Prepared {
+      ISaveableSettingHost* owner;
+      SaveableSettingBase* setting;
+      unsigned char* bytes;
+      size_t size;
+    };
+    static constexpr size_t prepare_capacity = 512;
+    const auto aligned = [](size_t size) -> size_t { return (size + 7u) & ~static_cast<size_t>(7u); };
+
+    // First pass: check that every value prepares, and add up the space the prepared values need.
+    // Preparing has no side effects, so nothing has changed if one fails.
+    size_t data_bytes = 0;
     for (size_t index = 0; index < count; ++index) {
       SL_SnapshotEntry& entry = entries[index];
-      unsigned char prepared_storage[512];
+      unsigned char prepared_storage[prepare_capacity];
       SL_PreparedValue prepared{prepared_storage, sizeof(prepared_storage)};
       SL_SnapshotValue snapshot{entry.bytes, entry.size, entry.size};
-      if (!entry.setting->prepare_snapshot_value(snapshot, prepared)) {
-        while (head) {
-          Prepared* removed = head;
-          head = head->next;
-          removed->~Prepared();
-          free_(removed);
-        }
-        return false;
-      }
-      void* memory = alloc_(sizeof(Prepared) + prepared.size);
-      if (!memory) {
-        while (head) {
-          Prepared* removed = head;
-          head = head->next;
-          removed->~Prepared();
-          free_(removed);
-        }
-        return false;
-      }
-      Prepared* item = new (memory) Prepared{nullptr, {}, prepared.size};
-      item->binding.owner = entry.owner;
-      item->binding.setting = entry.setting;
-      memcpy(item->bytes(), prepared.bytes, prepared.size);
-      *tail = item;
-      tail = &item->next;
+      if (!entry.setting->prepare_snapshot_value(snapshot, prepared)) return false;
+      data_bytes += aligned(prepared.size);
     }
 
-    bool ok = true;
-    for (Prepared* item = head; item; item = item->next)
-      item->binding.setting->commit_snapshot_value({item->bytes(), item->size, item->size});
-    for (Prepared* item = head; item; item = item->next) {
-      Prepared* previous = head;
-      while (previous != item && previous->binding.owner != item->binding.owner)
-        previous = previous->next;
-      if (previous == item) item->binding.owner->on_after_load();
+    // One allocation for all of them. An allocation per value was most of the time a Session clip
+    // launch took when the allocator is PSRAM's (about 16ms for a Euclidean lane).
+    const size_t list_bytes = aligned(count * sizeof(Prepared));
+    void* memory = alloc_(list_bytes + data_bytes);
+    if (!memory) return false;
+    Prepared* items = static_cast<Prepared*>(memory);
+    unsigned char* data = static_cast<unsigned char*>(memory) + list_bytes;
+    size_t remaining = data_bytes;
+
+    // Second pass: prepare again, into the block (same capacity as the first pass).
+    for (size_t index = 0; index < count; ++index) {
+      SL_SnapshotEntry& entry = entries[index];
+      size_t capacity = remaining;
+      if (capacity > prepare_capacity) capacity = prepare_capacity;
+      SL_PreparedValue prepared{data, capacity};
+      SL_SnapshotValue snapshot{entry.bytes, entry.size, entry.size};
+      if (!entry.setting->prepare_snapshot_value(snapshot, prepared)) {
+        free_(memory);
+        return false;
+      }
+      items[index] = Prepared{entry.owner, entry.setting, data, prepared.size};
+      data += aligned(prepared.size);
+      remaining -= aligned(prepared.size);
     }
-    while (head) {
-      Prepared* removed = head;
-      head = head->next;
-      removed->~Prepared();
-      free_(removed);
+
+    for (size_t index = 0; index < count; ++index)
+      items[index].setting->commit_snapshot_value({items[index].bytes, items[index].size, items[index].size});
+
+    // Once per owner. Entries come grouped by owner, so the earlier ones are only searched when the
+    // owner changes.
+    for (size_t index = 0; index < count; ++index) {
+      ISaveableSettingHost* owner = items[index].owner;
+      if (index > 0 && items[index - 1].owner == owner) continue;
+      bool seen = false;
+      for (size_t earlier = 0; earlier < index; ++earlier) {
+        if (items[earlier].owner == owner) {
+          seen = true;
+          break;
+        }
+      }
+      if (!seen) owner->on_after_load();
     }
-    return ok;
+
+    free_(memory);
+    return true;
   }
 
   bool replace_with_transition(const SL_SnapshotSet& baseline,
@@ -1832,6 +1845,14 @@ SL_FileReadReport sl_read_file_lines(const char* path, SL_FileLineCallback callb
 // File IO helpers.
 // scope: limits which settings are visited; defaults to SL_SCOPE_ALL (all settings).
 bool sl_load_from_file(const char* path, sl_scope_t scope = SL_SCOPE_ALL);
+
+// Loading in two halves, so the file can be read early and applied later.
+// sl_read_file_into_buffer: reads the whole file. False if it's missing, bigger
+// than capacity, or reads short. Nothing is applied.
+// sl_load_from_buffer_into: applies text read that way, exactly as
+// sl_load_from_file_into() would apply the file. The buffer isn't changed.
+bool sl_read_file_into_buffer(const char* path, char* buffer, size_t capacity, size_t& length);
+bool sl_load_from_buffer_into(ISaveableSettingHost* root, const char* buffer, size_t length, sl_scope_t scope = SL_SCOPE_ALL);
 bool sl_load_from_linkedlist(const char* path, const LinkedList<String>& lines, sl_scope_t scope = SL_SCOPE_ALL);
 bool sl_load_from_file_into(ISaveableSettingHost* root, const char* path, sl_scope_t scope = SL_SCOPE_ALL);
 struct SL_LoadReport {
@@ -1860,6 +1881,22 @@ struct SL_LoadOwnerSlot {
   ISaveableSettingHost* owner;
   SL_LoadOwnerSlot* next;
 };
+
+// Why a line in a best-effort load wasn't applied. Every one of these counts in
+// SL_LoadReport::failed; UNRESOLVED ones also count in SL_LoadReport::unresolved.
+// (Lines too long to read count in failed too, but aren't passed to the callback.)
+enum class SL_LoadFailure : uint8_t {
+  MALFORMED,        // no '=', or an empty path segment
+  UNRESOLVED,       // no setting at that path, in the scope being loaded
+  UNREADABLE,       // the setting's current value couldn't be read to compare with
+  WORKSPACE_FULL,   // too many owners to notify after the load
+  REJECTED,         // the setting didn't accept the value
+};
+const char* sl_load_failure_name(SL_LoadFailure reason);
+
+// Optional: called for each line that wasn't applied, with the line as it was in the file.
+typedef void (*SL_LoadFailureCallback)(const char* line, SL_LoadFailure reason, void* context);
+
 SL_LoadReport sl_load_best_effort_from_file_into(
   ISaveableSettingHost* root,
   const char* path,
@@ -1867,7 +1904,9 @@ SL_LoadReport sl_load_best_effort_from_file_into(
   SL_LoadOwnerSlot* owners,
   size_t owner_capacity,
   void (*before_apply)(void*) = nullptr,
-  void* context = nullptr
+  void* context = nullptr,
+  SL_LoadFailureCallback on_failure = nullptr,
+  void* failure_context = nullptr
 );
 bool sl_load_from_linkedlist_into(ISaveableSettingHost* root, const LinkedList<String>& lines, sl_scope_t scope = SL_SCOPE_ALL);
 bool sl_save_to_file(ISaveableSettingHost* root, const char* path, sl_scope_t scope = SL_SCOPE_ALL);

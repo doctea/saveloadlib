@@ -113,6 +113,17 @@ int main() {
     assert(sl_load_from_linkedlist("ignored", lines, 4));
     assert(global.loaded["value"] == "17" && global.notifications == 1);
     target.loaded.clear();
+    char held[64]; size_t held_length = 0;
+    assert(sl_read_file_into_buffer("preset", held, sizeof(held), held_length) && held_length == SD.files["preset"].size());
+    assert(target.loaded.empty());
+    const int notified_before = target.notifications;
+    assert(sl_load_from_buffer_into(&target, held, held_length, 4));
+    assert(target.loaded["value"] == "42" && target.loaded["child~amount"] == "0.5" && target.notifications == notified_before + 1);
+    target.loaded.clear();
+    assert(sl_load_from_buffer_into(&target, held, held_length, 4) && target.loaded["value"] == "42");
+    assert(!sl_read_file_into_buffer("preset", held, 4, held_length) && held_length == 0);
+    assert(!sl_read_file_into_buffer("missing", held, sizeof(held), held_length));
+    target.loaded.clear();
     assert(sl_load_from_file_into(&target, "preset", 2));
     assert(target.loaded.empty());
 }
@@ -226,6 +237,16 @@ static bool exclude_locked(const char* line, void*) {
     return std::strncmp(line, "locked=", 7) != 0;
 }
 static void before_load(void *context) { ++*static_cast<int *>(context); }
+struct FailureLog {
+    std::string lines[4];
+    SL_LoadFailure reasons[4];
+    int count = 0;
+};
+static void record_failure(const char* line, SL_LoadFailure reason, void* context) {
+    FailureLog* log = static_cast<FailureLog*>(context);
+    if (log->count < 4) { log->lines[log->count] = line; log->reasons[log->count] = reason; }
+    ++log->count;
+}
 int main() {
     ChangeHost direct;
     SL_LoadOwnerSlot owners[8];
@@ -278,6 +299,21 @@ int main() {
     assert(report.read_ok && report.applied == 1 && report.failed == 1 && report.owner_capacity_exceeded);
     assert(workspace_host.value == 3 && workspace_host.leaf.value == 0);
     assert(workspace_host.notified == 1 && workspace_host.leaf.notified == 0);
+
+    // the optional failure callback gets each line that wasn't applied, as it was, and why
+    ChangeHost reported;
+    FailureLog log;
+    report = sl_load_best_effort_from_file_into(&reported, "partial", SL_SCOPE_SCENE, owners, 8, nullptr, nullptr, record_failure, &log);
+    assert(report.failed == 3 && report.applied == 2 && log.count == 3 && reported.value == 12);
+    assert(log.lines[0] == "missing=1" && log.reasons[0] == SL_LoadFailure::UNRESOLVED);
+    assert(log.lines[1] == "value=reject" && log.reasons[1] == SL_LoadFailure::REJECTED);
+    assert(log.lines[2] == "invalid" && log.reasons[2] == SL_LoadFailure::MALFORMED);
+    Mixer reported_workspace("mix");
+    FailureLog workspace_log;
+    report = sl_load_best_effort_from_file_into(&reported_workspace, "owners", SL_SCOPE_SCENE, owners, 1, nullptr, nullptr, record_failure, &workspace_log);
+    assert(workspace_log.count == 1 && workspace_log.lines[0] == "Parameter~modslots=4");
+    assert(workspace_log.reasons[0] == SL_LoadFailure::WORKSPACE_FULL);
+    assert(std::strcmp(sl_load_failure_name(SL_LoadFailure::UNRESOLVED), "unknown setting") == 0);
 
     Mixer source("Mixer One"), destination("Mixer Two"), unrelated("root");
     SL_ROOT = &unrelated; source.value = 2; source.leaf.value = 77;

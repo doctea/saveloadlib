@@ -53,6 +53,41 @@ bool sl_parse_line_buffer_into(ISaveableSettingHost* root, char* linebuf, sl_sco
   return root->load_line(segments, segment_count, equals + 1, scope);
 }
 
+// Passes each line of text already in memory to callback. The text isn't changed.
+// If the text was read short (report.read_ok false), a last line with no newline is dropped.
+static void sl_read_lines_from_buffer(
+  const char* buffer,
+  size_t length,
+  SL_FileLineCallback callback,
+  void* context,
+  SL_FileReadReport& report
+) {
+  char line[SL_MAX_LINE + 1];
+  const char* cursor = buffer;
+  const char* end = buffer + length;
+  while (cursor < end) {
+    const char* newline = (const char*)memchr(cursor, '\n', (size_t)(end - cursor));
+    if (!newline && !report.read_ok) break;
+    size_t line_length = newline
+      ? (size_t)(newline - cursor)
+      : (size_t)(end - cursor);
+
+    if (line_length >= SL_MAX_LINE) {
+      Serial_printf(F("Oversized line of length %d: %.*s\n"), (int)line_length, (int)line_length, cursor);
+      ++report.oversized_lines;
+    } else {
+      memcpy(line, cursor, line_length);
+      line[line_length] = '\0';
+      ++report.lines_read;
+      if (!callback(line, context)) {
+        Serial_printf(F("Callback failed for line: %s\n"), line);
+        report.callback_failed = true;
+      }
+    }
+    cursor = newline ? newline + 1 : end;
+  }
+}
+
 SL_FileReadReport sl_read_file_lines(
   const char* path,
   SL_FileLineCallback callback,
@@ -79,30 +114,7 @@ SL_FileReadReport sl_read_file_lines(
     file.close();
     report.bulk_read = true;
     report.read_ok = got == file_size;
-
-    char* cursor = sl_file_read_buf;
-    char* end = sl_file_read_buf + got;
-    while (cursor < end) {
-      char* newline = (char*)memchr(cursor, '\n', (size_t)(end - cursor));
-			if (!newline && !report.read_ok) break;
-      size_t length = newline
-        ? (size_t)(newline - cursor)
-        : (size_t)(end - cursor);
-
-      if (length >= SL_MAX_LINE) {
-        Serial_printf(F("Oversized line of length %d: %.*s\n"), (int)length, (int)length, cursor);
-        ++report.oversized_lines;
-      } else {
-        memcpy(line, cursor, length);
-        line[length] = '\0';
-        ++report.lines_read;
-        if (!callback(line, context)) {
-          Serial_printf(F("Callback failed for line: %s\n"), line);
-          report.callback_failed = true;
-        }
-      }
-      cursor = newline ? newline + 1 : end;
-    }
+    sl_read_lines_from_buffer(sl_file_read_buf, got, callback, context, report);
     return report;
   }
 
@@ -161,6 +173,51 @@ bool sl_load_from_file(const char* path, sl_scope_t scope) {
   return sl_load_from_file_into(SL_ROOT, path, scope);
 }
 
+bool sl_read_file_into_buffer(const char* path, char* buffer, size_t capacity, size_t& length) {
+  length = 0;
+  if (!path || !buffer || capacity == 0) return false;
+
+#if defined(ENABLE_SD) && defined(SD_FAT_TEENSY_MODIFIED) && defined(__arm__)
+  // Teensy's SD library: its SdFat file can live on the stack, where SD.open() would
+  // allocate a File object. This is meant to be called after setup(), so it shouldn't allocate.
+  FsFile file = SD.sdfs.open(path, O_RDONLY);    // (SD.h #undefs SDFAT_FILE, which is FsFile here)
+  if (!file) return false;
+  size_t file_size = (size_t)file.fileSize();
+#else
+  #if defined(ENABLE_SD)
+    File file = SD.open(path, FILE_READ);
+  #elif defined(ENABLE_LITTLEFS)
+    File file = LittleFS.open(path, "r");
+  #endif
+  if (!file) return false;
+  size_t file_size = (size_t)file.size();
+#endif
+  if (file_size > capacity) {
+    file.close();
+    return false;
+  }
+  size_t got = 0;
+  if (file_size > 0) got = file.read((uint8_t*)buffer, file_size);
+  file.close();
+  if (got != file_size) return false;
+  length = got;
+  return true;
+}
+
+bool sl_load_from_buffer_into(
+  ISaveableSettingHost* root,
+  const char* buffer,
+  size_t length,
+  sl_scope_t scope
+) {
+  if (!root || (!buffer && length > 0)) return false;
+  SL_LegacyLoadContext load = {root, scope};
+  SL_FileReadReport report = {false, true, true, false, 0, 0};
+  if (length > 0) sl_read_lines_from_buffer(buffer, length, sl_load_legacy_line, &load, report);
+  sl_notify_after_load(root);
+  return true;
+}
+
 bool sl_load_from_linkedlist_into(
   ISaveableSettingHost* root,
   const LinkedList<String>& lines,
@@ -193,16 +250,32 @@ static void sl_apply_best_effort_line(
   SL_LoadOwnerSlot*& last_owner,
   bool& started,
   void (*before_apply)(void*),
-  void* context
+  void* context,
+  SL_LoadFailureCallback on_failure,
+  void* failure_context
 ) {
   while (*line == ' ' || *line == '\t') ++line;
   size_t length = strlen(line);
   while (length && line[length - 1] == '\r') line[--length] = '\0';
   if (!length || *line == '#') return;
 
+  // the line is cut up in place below, so keep a copy for the failure callback
+  char original[SL_MAX_LINE];
+  original[0] = '\0';
+  if (on_failure) {
+    strncpy(original, line, sizeof(original) - 1);
+    original[sizeof(original) - 1] = '\0';
+  }
+  // counts a line that wasn't applied, and tells the caller's callback if there is one
+  auto fail = [&](SL_LoadFailure reason) {
+    ++report.failed;
+    if (reason == SL_LoadFailure::UNRESOLVED) ++report.unresolved;
+    if (on_failure) on_failure(original, reason, failure_context);
+  };
+
   char* equals = strchr(line, '=');
   if (!equals || equals == line || *line == '~' || equals[-1] == '~') {
-    ++report.failed;
+    fail(SL_LoadFailure::MALFORMED);
     return;
   }
 
@@ -213,7 +286,7 @@ static void sl_apply_best_effort_line(
   for (char* cursor = line; *cursor; ++cursor) {
     if (*cursor == '~') {
       if (cursor[1] == '~' || count == 32) {
-        ++report.failed;
+        fail(SL_LoadFailure::MALFORMED);
         return;
       }
       *cursor = '\0';
@@ -231,8 +304,7 @@ static void sl_apply_best_effort_line(
   SL_ChangeBinding binding;
   if (!root->resolve_change_binding(path, count, scope, binding) || !binding.owner
       || (!binding.setting && (!binding.read_value || !binding.write_value))) {
-    ++report.failed;
-    ++report.unresolved;
+    fail(SL_LoadFailure::UNRESOLVED);
     return;
   }
 
@@ -241,12 +313,12 @@ static void sl_apply_best_effort_line(
     const char* existing = binding.setting->get_line();
     const char* existing_value = existing ? strchr(existing, '=') : nullptr;
     if (!existing_value || strlen(existing_value + 1) >= sizeof(current)) {
-      ++report.failed;
+      fail(SL_LoadFailure::UNREADABLE);
       return;
     }
     strcpy(current, existing_value + 1);
   } else if (!binding.read_value(binding.context, binding.token, current, sizeof(current))) {
-    ++report.failed;
+    fail(SL_LoadFailure::UNREADABLE);
     return;
   }
 
@@ -265,7 +337,7 @@ static void sl_apply_best_effort_line(
   }
   if (probes == owner_capacity) {
     report.owner_capacity_exceeded = true;
-    ++report.failed;
+    fail(SL_LoadFailure::WORKSPACE_FULL);
     return;
   }
 
@@ -278,7 +350,7 @@ static void sl_apply_best_effort_line(
     ? binding.setting->parse_key_value(binding.setting->label, value)
     : binding.write_value(binding.context, binding.token, value);
   if (!applied) {
-    ++report.failed;
+    fail(SL_LoadFailure::REJECTED);
     return;
   }
 
@@ -292,6 +364,17 @@ static void sl_apply_best_effort_line(
   ++report.applied;
 }
 
+const char* sl_load_failure_name(SL_LoadFailure reason) {
+  switch (reason) {
+    case SL_LoadFailure::MALFORMED:       return "malformed";
+    case SL_LoadFailure::UNRESOLVED:      return "unknown setting";
+    case SL_LoadFailure::UNREADABLE:      return "can't read current value";
+    case SL_LoadFailure::WORKSPACE_FULL:  return "workspace full";
+    case SL_LoadFailure::REJECTED:        return "value rejected";
+  }
+  return "?";
+}
+
 struct SL_BestEffortLoadContext {
   ISaveableSettingHost* root;
   sl_scope_t scope;
@@ -303,13 +386,15 @@ struct SL_BestEffortLoadContext {
   bool started;
   void (*before_apply)(void*);
   void* context;
+  SL_LoadFailureCallback on_failure;
+  void* failure_context;
 };
 
 static bool sl_apply_best_effort_line_callback(char* line, void* context) {
   SL_BestEffortLoadContext* load = static_cast<SL_BestEffortLoadContext*>(context);
   sl_apply_best_effort_line(load->root, line, load->scope, *load->report,
       load->owners, load->owner_capacity, load->first_owner, load->last_owner,
-      load->started, load->before_apply, load->context);
+      load->started, load->before_apply, load->context, load->on_failure, load->failure_context);
   return true;
 }
 
@@ -320,7 +405,9 @@ SL_LoadReport sl_load_best_effort_from_file_into(
   SL_LoadOwnerSlot* owners,
   size_t owner_capacity,
   void (*before_apply)(void*),
-  void* context
+  void* context,
+  SL_LoadFailureCallback on_failure,
+  void* failure_context
 ) {
   SL_LoadReport report = {false, 0, 0, 0, 0, false, false, false};
   if (!root || !path || !owners || !owner_capacity) return report;
@@ -328,7 +415,7 @@ SL_LoadReport sl_load_best_effort_from_file_into(
   memset(owners, 0, owner_capacity * sizeof(*owners));
   SL_BestEffortLoadContext load = {
     root, scope, &report, owners, owner_capacity,
-    nullptr, nullptr, false, before_apply, context
+    nullptr, nullptr, false, before_apply, context, on_failure, failure_context
   };
   SL_FileReadReport file_report = sl_read_file_lines(path, sl_apply_best_effort_line_callback, &load);
 	report.opened = file_report.opened;

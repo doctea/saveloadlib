@@ -919,6 +919,66 @@ void test_direct_scalar_and_byte_array_snapshots() {
     TEST_ASSERT_EQUAL_UINT8(1, bytes[0]);
 }
 
+// apply_strict: two owners (each told once), a scalar and an array, one allocation for the apply;
+// and a value that can't be applied leaves everything as it was
+static int strict_allocations = 0;
+static void* strict_alloc(size_t size) { ++strict_allocations; return malloc(size); }
+static void strict_free(void* memory) { free(memory); }
+
+class StrictLeaf : public SHStorage<0, 2> {
+public:
+    int value = 1;
+    uint8_t bytes[5] = {1, 2, 3, 4, 5};
+    int notifications = 0;
+    StrictLeaf(const char* name) { set_path_segment(name); }
+    void setup_saveable_settings() override {
+        register_setting(new LSaveableSetting<int>("value", "StrictLeaf", &value), SL_SCOPE_ALL);
+        register_setting(new SaveableByteArraySetting<uint8_t>("bytes", "StrictLeaf", bytes, 5), SL_SCOPE_ALL);
+    }
+    void on_after_load() override { ++notifications; }
+};
+
+class StrictRoot : public SHStorage<2, 0> {
+public:
+    StrictLeaf first{"first"};
+    StrictLeaf second{"second"};
+    StrictRoot() { set_path_segment("root"); }
+    void setup_saveable_settings() override {
+        first.setup_saveable_settings();
+        second.setup_saveable_settings();
+        register_child(&first);
+        register_child(&second);
+    }
+};
+
+void test_snapshot_set_apply_strict_owners_and_one_allocation() {
+    StrictRoot root;
+    root.setup_saveable_settings();
+
+    SL_SnapshotSet clip(strict_alloc, strict_free);
+    TEST_ASSERT_TRUE(clip.capture_host(&root, SL_SCOPE_ALL));
+    TEST_ASSERT_EQUAL_UINT(4, clip.size());
+
+    root.first.value = 10;
+    root.second.value = 20;
+    root.second.bytes[4] = 50;
+    strict_allocations = 0;
+    TEST_ASSERT_TRUE(clip.apply_strict());
+    TEST_ASSERT_EQUAL_INT(1, strict_allocations);
+    TEST_ASSERT_EQUAL_INT(1, root.first.value);
+    TEST_ASSERT_EQUAL_INT(1, root.second.value);
+    TEST_ASSERT_EQUAL_UINT8(5, root.second.bytes[4]);
+    TEST_ASSERT_EQUAL_INT(1, root.first.notifications);
+    TEST_ASSERT_EQUAL_INT(1, root.second.notifications);
+
+    // the last value can't be applied: nothing changes, nobody is told
+    root.first.value = 10;
+    static_cast<SaveableByteArraySetting<uint8_t>*>(clip.entries[3].setting)->data = nullptr;
+    TEST_ASSERT_FALSE(clip.apply_strict());
+    TEST_ASSERT_EQUAL_INT(10, root.first.value);
+    TEST_ASSERT_EQUAL_INT(1, root.first.notifications);
+}
+
 int main(int argc, char** argv) {
     UNITY_BEGIN();
     RUN_TEST(test_lsaveable_round_trip);
@@ -926,6 +986,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_changeset_preview_apply_undo);
     RUN_TEST(test_snapshot_set_host_capture_diff_and_restore);
     RUN_TEST(test_snapshot_set_matches_live_by_scope);
+    RUN_TEST(test_snapshot_set_apply_strict_owners_and_one_allocation);
     RUN_TEST(test_snapshot_set_text_round_trip);
     RUN_TEST(test_direct_scalar_and_byte_array_snapshots);
     RUN_TEST(test_three_level_nested_route_and_round_trip);
