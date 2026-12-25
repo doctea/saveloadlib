@@ -2,7 +2,32 @@
 
 Classes and helpers to manage saving + recalling a hierarchy of settings as a flat key=value text file, using a `~`-delimited path to identify each setting in the tree.
 
-For use in my Microlidian and Nexus6/usb_midi_clocker projects.
+Used by [Nexus6](https://github.com/doctea/usb_midi_clocker), [Microlidian](https://github.com/doctea/Microlidian),
+[Compulidian](https://github.com/doctea/Compulidian), and the [seqlib](https://github.com/doctea/seqlib),
+[parameters](https://github.com/doctea/parameters) and [midihelpers](https://github.com/doctea/midihelpers) libraries.
+Runs on Teensy 4.x and RP2040/RP2350, and on the desktop for tests.
+
+Main features: a tree of objects that register their own settings, `path=value` text files,
+save scopes (system/project/scene and so on), staged loads with preview and undo, best-effort
+loading that reports what didn't apply, snapshots for comparing and restoring state, and arena
+allocation to keep heap use predictable.
+
+## Installing
+
+```ini
+lib_deps =
+    https://github.com/doctea/foundling
+    https://github.com/doctea/saveloadlib
+    https://github.com/doctea/Functional-Vlpp      ; doctea's fork
+    vortigont/LinkedList
+build_flags =
+    -DENABLE_STORAGE
+    -DENABLE_SD            ; or -DENABLE_LITTLEFS: the library only builds with one of them
+```
+
+[`examples/settings_tree`](examples/settings_tree) builds a small tree, prints it and loads
+values back from a text buffer. It has been built and run on the desktop (against the Nexus6
+desktop-sim shim) but not yet on hardware.
 
 Largely vibe-coded using Claude, based on my experience with save/load code in previous projects and the needs of Microlidian. The main goal was to have a simple way to manage a large number of settings across multiple classes, without needing to write custom serialisation code for each one or manually call save/load on each object.
 
@@ -321,8 +346,9 @@ All three accept an optional `max_depth` argument (default 8).
 
 | Flag | Effect |
 |---|---|
+| `ENABLE_STORAGE` | Turns on save/load support in the libraries that use saveloadlib |
 | `ENABLE_LITTLEFS` | Enable LittleFS file I/O |
-| `ENABLE_SD` | Enable SD card file I/O |
+| `ENABLE_SD` | Enable SD card file I/O. One of `ENABLE_SD` or `ENABLE_LITTLEFS` is needed for the library's sources to build at all. |
 | `SL_MAX_CHILDREN` | Override default children slots (24) for `SHNode`/`SHLeaf` aliases |
 | `SL_MAX_SETTINGS` | Override default setting slots (24) |
 | `SL_MAX_LABEL` | Override max label length in bytes (48) |
@@ -377,3 +403,9 @@ Recommended cadence:
 - Run unit tests on every functional change
 - Run benchmarks before and after optimisation work
 - Keep one baseline benchmark output per release/major refactor for regression checks
+
+---
+
+## Licence
+
+No licence has been chosen yet. Until a `LICENSE` file is added, all rights are reserved by the author.
