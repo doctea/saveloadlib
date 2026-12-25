@@ -1,0 +1,22 @@
+name: Native tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}
+      - run: pip install platformio
+      - name: pio test -e native
+        run: pio test -e native
+      # test/native/test_subtree_host.js is left out until its stubs define F() and Serial_printf.

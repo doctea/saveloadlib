@@ -1,10 +1,23 @@
-{ 
+{
 	"name": "saveloadlib",
 	"version": "0.1.9",
-	"dependencies": { "foundling": "*" },
+	"description": "Save and load a tree of settings as path=value text files, with scopes, staged loads with undo, best-effort loading, snapshots and arena allocation. For Arduino music devices.",
+	"keywords": ["settings", "save", "load", "presets", "sd", "littlefs", "serialisation", "teensy", "rp2040"],
+	"authors": [{ "name": "Tristan Rowley", "url": "https://github.com/doctea" }],
 	"repository":
 	{
 		"type": "git",
 		"url": "https://github.com/doctea/saveloadlib.git"
+	},
+	"homepage": "https://github.com/doctea/saveloadlib",
+	"frameworks": ["arduino"],
+	"platforms": ["teensy", "raspberrypi", "native"],
+	"dependencies": {
+		"foundling": "https://github.com/doctea/foundling",
+		"Functional-Vlpp": "https://github.com/doctea/Functional-Vlpp",
+		"vortigont/LinkedList": "*"
+	},
+	"export": {
+		"exclude": ["test", "scripts", ".github", ".vscode", "bench_run_*.txt", "platformio.ini"]
 	}
 }
