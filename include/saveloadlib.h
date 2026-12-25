@@ -762,6 +762,15 @@ public:
     return nullptr;
   }
 
+  // As find(), trying `index` first: two captures of the same tree list their settings in the same
+  // order, so comparing them is then one step per entry instead of a search.
+  const SL_SnapshotEntry* find_near(size_t index, ISaveableSettingHost* owner,
+      SaveableSettingBase* setting) const {
+    if (index < count && entries[index].owner == owner && entries[index].setting == setting)
+      return &entries[index];
+    return find(owner, setting);
+  }
+
   // Write the snapshot as "path=value" lines, paths relative to root (as sl_save_to_file writes
   // them from root), in tree order. Entries not under root are left out. False if a value can't
   // be written as text.
@@ -846,7 +855,7 @@ public:
     size_t changed_bytes = 0;
     for (size_t index = 0; index < live.count; ++index) {
       const SL_SnapshotEntry& current = live.entries[index];
-      const SL_SnapshotEntry* before = baseline.find(current.owner, current.setting);
+      const SL_SnapshotEntry* before = baseline.find_near(index, current.owner, current.setting);
       SL_SnapshotValue before_snapshot{before ? before->bytes : nullptr,
           before ? before->size : 0, before ? before->size : 0};
       SL_SnapshotValue live_snapshot{current.bytes, current.size, current.size};
@@ -871,7 +880,7 @@ public:
     count = 0;
     for (size_t index = 0; index < live.count; ++index) {
       const SL_SnapshotEntry& current = live.entries[index];
-      const SL_SnapshotEntry* before = baseline.find(current.owner, current.setting);
+      const SL_SnapshotEntry* before = baseline.find_near(index, current.owner, current.setting);
       SL_SnapshotValue before_snapshot{before ? before->bytes : nullptr,
           before ? before->size : 0, before ? before->size : 0};
       SL_SnapshotValue live_snapshot{current.bytes, current.size, current.size};
