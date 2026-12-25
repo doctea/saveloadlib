@@ -88,6 +88,92 @@ static void sl_read_lines_from_buffer(
   }
 }
 
+// ── Safe saves ───────────────────────────────────────────────────────────────
+// A save is written to "<path>.tmp" first. Only when that file is complete and closed does it
+// replace <path>, so a power cut or a failed write mid-save leaves the previous file intact.
+// If the power goes in the moment between removing <path> and renaming the temp file over it,
+// the next load finds <path> missing and the .tmp beside it, and promotes it, but only if the
+// .tmp ends with the end marker that is written last, so a half-written file is never used.
+
+bool sl_temp_path_for(const char* path, char* out, size_t capacity) {
+  if (!path || !out || capacity == 0) return false;
+  const int written = snprintf(out, capacity, "%s.tmp", path);
+  return written > 0 && (size_t)written < capacity;
+}
+
+static bool sl_fs_exists(const char* path) {
+#if defined(ENABLE_SD)
+  return SD.exists(path);
+#else
+  return LittleFS.exists(path);
+#endif
+}
+
+static bool sl_fs_remove(const char* path) {
+#if defined(ENABLE_SD)
+  return SD.remove(path);
+#else
+  return LittleFS.remove(path);
+#endif
+}
+
+static bool sl_fs_rename(const char* from, const char* to) {
+#if defined(ENABLE_SD)
+  return SD.rename(from, to);
+#else
+  return LittleFS.rename(from, to);
+#endif
+}
+
+// Opens a fresh, empty file for writing. (SD's FILE_WRITE appends to an existing file, so any
+// leftover file is removed first.)
+File sl_open_new_file_for_write(const char* path) {
+  if (sl_fs_exists(path)) sl_fs_remove(path);
+#if defined(ENABLE_SD)
+  return SD.open(path, FILE_WRITE);
+#else
+  return LittleFS.open(path, "w");
+#endif
+}
+
+// Replace path with the finished temp file.
+bool sl_replace_with_temp(const char* temp_path, const char* path) {
+  if (sl_fs_exists(path) && !sl_fs_remove(path)) return false;
+  return sl_fs_rename(temp_path, path);
+}
+
+// Throw away an unfinished temp file after a failed save.
+void sl_discard_temp(const char* temp_path) {
+  if (sl_fs_exists(temp_path)) sl_fs_remove(temp_path);
+}
+
+// True if the file's last line is SL_SAVE_END_MARKER, i.e. the save that wrote it finished.
+static bool sl_file_has_end_marker(const char* path) {
+#if defined(ENABLE_SD)
+  File file = SD.open(path, FILE_READ);
+#else
+  File file = LittleFS.open(path, "r");
+#endif
+  if (!file) return false;
+  char tail[40] = {0};
+  const size_t size = (size_t)file.size();
+  const size_t want = size < sizeof(tail) - 1 ? size : sizeof(tail) - 1;
+  file.seek(size - want);
+  const size_t got = file.read((uint8_t*)tail, want);
+  file.close();
+  tail[got] = '\0';
+  return strstr(tail, SL_SAVE_END_MARKER) != nullptr;
+}
+
+bool sl_recover_interrupted_save(const char* path) {
+  char temp_path[SL_MAX_PATH_FOR_TEMP];
+  if (!sl_temp_path_for(path, temp_path, sizeof(temp_path))) return false;
+  if (sl_fs_exists(path) || !sl_fs_exists(temp_path)) return false;
+  if (!sl_file_has_end_marker(temp_path)) return false;    // the save never finished
+  Warn_printf("saveloadlib: %s was missing; restoring it from %s\n", path, temp_path);
+  return sl_fs_rename(temp_path, path);
+}
+
 SL_FileReadReport sl_read_file_lines(
   const char* path,
   SL_FileLineCallback callback,
@@ -95,6 +181,7 @@ SL_FileReadReport sl_read_file_lines(
 ) {
   SL_FileReadReport report = {false, false, false, false, 0, 0};
   if (!path || !callback) return report;
+  sl_recover_interrupted_save(path);
 
 #if defined(ENABLE_SD)
   File file = SD.open(path, FILE_READ);
@@ -176,6 +263,7 @@ bool sl_load_from_file(const char* path, sl_scope_t scope) {
 bool sl_read_file_into_buffer(const char* path, char* buffer, size_t capacity, size_t& length) {
   length = 0;
   if (!path || !buffer || capacity == 0) return false;
+  sl_recover_interrupted_save(path);
 
 #if defined(ENABLE_SD) && defined(SD_FAT_TEENSY_MODIFIED) && defined(__arm__)
   // Teensy's SD library: its SdFat file can live on the stack, where SD.open() would
@@ -443,31 +531,32 @@ bool SL_ChangeSet::stage_file(const char* path) {
 
 bool SL_ChangeSet::write_to_file(const char* path) const {
   if (!path) return false;
-#if defined(ENABLE_SD)
-  SD.remove(path);
-  File file = SD.open(path, FILE_WRITE);
-#elif defined(ENABLE_LITTLEFS)
-  LittleFS.remove(path);
-  File file = LittleFS.open(path, "w");
-#else
-  return false;
-#endif
+  char temp_path[SL_MAX_PATH_FOR_TEMP];
+  if (!sl_temp_path_for(path, temp_path, sizeof(temp_path))) return false;
+  File file = sl_open_new_file_for_write(temp_path);
   if (!file) return false;
 
+  bool ok = true;
   char header[128];
   snprintf(header, sizeof(header), "#saveloadlib_version=" SL_LIB_VERSION);
-  if (file.println(header) == 0) { file.close(); return false; }
+  ok = ok && file.println(header) != 0;
   snprintf(header, sizeof(header), "#saveloadlib_format=" SL_FILE_FORMAT_VERSION_STR);
-  if (file.println(header) == 0) { file.close(); return false; }
+  ok = ok && file.println(header) != 0;
   snprintf(header, sizeof(header), "#saveloadlib_scope=0x%02X:%s",
       (unsigned)scope_, sl_scope_to_string(scope_));
-  if (file.println(header) == 0) { file.close(); return false; }
+  ok = ok && file.println(header) != 0;
 
-  for (Entry* entry = head_; entry; entry = entry->next) {
-    if (file.println(entry->line) == 0) { file.close(); return false; }
+  for (Entry* entry = head_; ok && entry; entry = entry->next) {
+    ok = file.println(entry->line) != 0;
   }
+  ok = ok && file.println(SL_SAVE_END_MARKER) != 0;
   file.close();
-  return true;
+
+  if (!ok) {
+    sl_discard_temp(temp_path);    // the previous file at path is untouched
+    return false;
+  }
+  return sl_replace_with_temp(temp_path, path);
 }
 
 #endif

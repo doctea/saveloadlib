@@ -68,21 +68,44 @@ SL_TreeCounts sl_count_tree(ISaveableSettingHost* root, bool force, sl_scope_t s
 
 // Loading helpers are implemented in sl_file_io.cpp.
 
-// File writer helper
+// Safe-save helpers, in sl_file_io.cpp.
+bool sl_temp_path_for(const char* path, char* out, size_t capacity);
+File sl_open_new_file_for_write(const char* path);
+bool sl_replace_with_temp(const char* temp_path, const char* path);
+void sl_discard_temp(const char* temp_path);
+
+// File writer helper: writes to "<path>.tmp" and only replaces <path> once everything has been
+// written and the file closed, so an interrupted save can't destroy the previous file.
 struct FileWriter {
   File f;
-  bool begin(const char* path) {
-#if defined(ENABLE_SD)
-    f = SD.open(path, FILE_WRITE);
-#elif defined(ENABLE_LITTLEFS)
-    f = LittleFS.open(path, "w");
-#else
-    return false;
-#endif
-    return (bool)f;
+  bool ok = false;
+  char path[SL_MAX_PATH_FOR_TEMP];
+  char temp_path[SL_MAX_PATH_FOR_TEMP];
+
+  bool begin(const char* target) {
+    ok = false;
+    if (!target) return false;
+    if (snprintf(path, sizeof(path), "%s", target) >= (int)sizeof(path)) return false;
+    if (!sl_temp_path_for(path, temp_path, sizeof(temp_path))) return false;
+    f = sl_open_new_file_for_write(temp_path);
+    ok = (bool)f;
+    return ok;
   }
-  void writeLine(const char* line) { if (f) f.println(line); }
-  void end() { if (f) f.close(); }
+  void writeLine(const char* line) {
+    if (!f || !ok) return;
+    if (f.println(line) == 0) ok = false;
+  }
+  // Finish the save. Returns false (leaving the previous file in place) if anything failed.
+  bool end() {
+    if (!f) return false;
+    writeLine(SL_SAVE_END_MARKER);    // lets recovery tell a finished save from an interrupted one
+    f.close();
+    if (!ok) {
+      sl_discard_temp(temp_path);
+      return false;
+    }
+    return sl_replace_with_temp(temp_path, path);
+  }
 } globalFileWriter;
 
 static void sl_file_output_cb(const char* line) { globalFileWriter.writeLine(line); }
@@ -105,8 +128,7 @@ bool sl_save_to_file(ISaveableSettingHost* root, const char* path, sl_scope_t sc
   char prefix[1] = {0};
   //Serial.printf("Saving to '%s' with scope mask 0x%02X... starting at %s\n", path, scope, root->path_segment);
   root->save_recursive(prefix, 0, sl_file_output_cb, scope);
-  globalFileWriter.end();
-  return true;
+  return globalFileWriter.end();
 }
 
 // Save each scope to its configured file.

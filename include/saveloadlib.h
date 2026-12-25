@@ -1920,6 +1920,19 @@ SL_LoadReport sl_load_best_effort_from_file_into(
 bool sl_load_from_linkedlist_into(ISaveableSettingHost* root, const LinkedList<String>& lines, sl_scope_t scope = SL_SCOPE_ALL);
 bool sl_save_to_file(ISaveableSettingHost* root, const char* path, sl_scope_t scope = SL_SCOPE_ALL);
 
+// Longest path (including the ".tmp" suffix safe saves use) that saving and recovery handle.
+#ifndef SL_MAX_PATH_FOR_TEMP
+  #define SL_MAX_PATH_FOR_TEMP 128
+#endif
+// Last line of every saved file. Loading skips it like the other # header lines.
+#define SL_SAVE_END_MARKER "#saveloadlib_end"
+
+// Saves are written to "<path>.tmp" and renamed over <path> only once complete, so an
+// interrupted save leaves the previous file intact. If a power cut lands between removing
+// <path> and the rename, <path> is missing but "<path>.tmp" is complete: this renames it back.
+// Loads call it automatically; returns true if it restored a file.
+bool sl_recover_interrupted_save(const char* path);
+
 // ---------------------------------------------------------------------------
 // Optional bulk file-read buffer
 // ---------------------------------------------------------------------------
