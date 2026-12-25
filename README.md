@@ -2,7 +2,7 @@
 
 Classes and helpers to manage saving + recalling a hierarchy of settings as a flat key=value text file, using a `~`-delimited path to identify each setting in the tree.
 
-Used by [Nexus6](https://github.com/doctea/usb_midi_clocker), [Microlidian](https://github.com/doctea/Microlidian),
+Used by [Penfield](https://github.com/doctea/usb_midi_clocker), [Microlidian](https://github.com/doctea/Microlidian),
 [Compulidian](https://github.com/doctea/Compulidian), and the [seqlib](https://github.com/doctea/seqlib),
 [parameters](https://github.com/doctea/parameters) and [midihelpers](https://github.com/doctea/midihelpers) libraries.
 Runs on Teensy 4.x and RP2040/RP2350, and on the desktop for tests.
@@ -26,8 +26,8 @@ build_flags =
 ```
 
 [`examples/settings_tree`](examples/settings_tree) builds a small tree, prints it and loads
-values back from a text buffer. It has been built and run on the desktop (against the Nexus6
-desktop-sim shim) but not yet on hardware.
+values back from a text buffer. It has been built and run on the desktop (against the desktop-sim shim from
+Penfield) but not yet on hardware.
 
 Largely vibe-coded using Claude, based on my experience with save/load code in previous projects and the needs of Microlidian. The main goal was to have a simple way to manage a large number of settings across multiple classes, without needing to write custom serialisation code for each one or manually call save/load on each object.
 
