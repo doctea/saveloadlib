@@ -4,6 +4,7 @@
 
 #include "shared_debug.h"
 #include "saveloadlib.h"
+#include "serial_output.h"   // foundling::SerialPacket, used by debug_print_file()
 
 const char *warning_label = " - WARNING: no target nor getter func!";
 
