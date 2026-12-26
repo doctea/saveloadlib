@@ -74,6 +74,8 @@ struct FileWriter {
   File f;
   bool begin(const char* path) {
 #if defined(ENABLE_SD)
+    // FILE_WRITE appends to an existing file, so remove it first (as LittleFS's "w" does)
+    if (SD.exists(path)) SD.remove(path);
     f = SD.open(path, FILE_WRITE);
 #elif defined(ENABLE_LITTLEFS)
     f = LittleFS.open(path, "w");
