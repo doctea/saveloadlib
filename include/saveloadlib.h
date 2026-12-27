@@ -686,6 +686,24 @@ inline bool ISaveableSettingHost::resolve_change_binding(char** segments, int se
   return resolve_dynamic_change_binding(segments, seg_count, scope, binding);
 }
 
+// Optional: lets a project keep loading files saved before something was renamed. The function is given
+// each line as it's read, before anything looks at it. To change it, write the new line to out and
+// return true. It can be called more than once for the same line.
+using SL_LineRenamer = bool (*)(const char* line, char* out, size_t out_size);
+
+inline SL_LineRenamer& sl_line_renamer() {
+  static SL_LineRenamer renamer = nullptr;
+  return renamer;
+}
+
+inline void sl_set_line_renamer(SL_LineRenamer renamer) { sl_line_renamer() = renamer; }
+
+// The line to use: line itself, or buffer if the renamer changed it.
+inline const char* sl_renamed_line(const char* line, char* buffer, size_t buffer_size) {
+  if (!line || !sl_line_renamer() || !sl_line_renamer()(line, buffer, buffer_size)) return line;
+  return buffer;
+}
+
 using SL_ChangeSetAlloc = void* (*)(size_t);
 using SL_ChangeSetFree = void (*)(void*);
 using SL_ChangeSetOutput = void (*)(const char*, void*);
@@ -791,12 +809,14 @@ public:
     size_t needed_entries = 0;
     size_t needed_bytes = 0;
     unsigned char scratch[SL_MAX_LINE];
+    char renamed[SL_MAX_LINE];
     for (size_t index = 0; index < line_count; ++index) {
+      const char* line = sl_renamed_line(lines[index], renamed, sizeof(renamed));
       SL_ChangeBinding binding;
       const char* value = nullptr;
       SL_SnapshotValue parsed{scratch, sizeof(scratch), 0};
       if (
-        !resolve_text_line(root, lines[index], scope, binding, value)
+        !resolve_text_line(root, line, scope, binding, value)
         || !binding.setting->snapshot_from_text(value, parsed)
       ) {
         if (lines[index] && lines[index][0] && lines[index][0] != '#' && skipped) ++*skipped;
@@ -814,9 +834,10 @@ public:
     unsigned char* data = reinterpret_cast<unsigned char*>(block_owner_) + entry_bytes;
     count = 0;
     for (size_t index = 0; index < line_count && count < needed_entries; ++index) {
+      const char* line = sl_renamed_line(lines[index], renamed, sizeof(renamed));
       SL_ChangeBinding binding;
       const char* value = nullptr;
-      if (!resolve_text_line(root, lines[index], scope, binding, value)) continue;
+      if (!resolve_text_line(root, line, scope, binding, value)) continue;
       SL_SnapshotValue parsed{scratch, sizeof(scratch), 0};
       if (!binding.setting->snapshot_from_text(value, parsed)) continue;
       memcpy(data, scratch, parsed.size);

@@ -53,6 +53,14 @@ bool sl_parse_line_buffer_into(ISaveableSettingHost* root, char* linebuf, sl_sco
   return root->load_line(segments, segment_count, equals + 1, scope);
 }
 
+// Gives a line to callback, after the project's renamer (if any) has had a chance to change it.
+static bool sl_deliver_line(char* line, SL_FileLineCallback callback, void* context) {
+  if (!sl_line_renamer()) return callback(line, context);
+  char renamed[SL_MAX_LINE + 1];
+  if (sl_line_renamer()(line, renamed, SL_MAX_LINE)) return callback(renamed, context);
+  return callback(line, context);
+}
+
 // Passes each line of text already in memory to callback. The text isn't changed.
 // If the text was read short (report.read_ok false), a last line with no newline is dropped.
 static void sl_read_lines_from_buffer(
@@ -79,7 +87,7 @@ static void sl_read_lines_from_buffer(
       memcpy(line, cursor, line_length);
       line[line_length] = '\0';
       ++report.lines_read;
-      if (!callback(line, context)) {
+      if (!sl_deliver_line(line, callback, context)) {
         Serial_printf(F("Callback failed for line: %s\n"), line);
         report.callback_failed = true;
       }
@@ -229,7 +237,7 @@ SL_FileReadReport sl_read_file_lines(
 
     line[length] = '\0';
     ++report.lines_read;
-    if (!callback(line, context)) report.callback_failed = true;
+    if (!sl_deliver_line(line, callback, context)) report.callback_failed = true;
   }
 
   if ((size_t)file.position() != file_size) report.read_ok = false;

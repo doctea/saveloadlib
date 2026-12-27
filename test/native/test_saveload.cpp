@@ -869,6 +869,21 @@ void test_snapshot_set_text_round_trip() {
     TEST_ASSERT_EQUAL_UINT8(1, root.child.steps[0]);
     TEST_ASSERT_EQUAL_UINT8(250, root.child.steps[3]);
     TEST_ASSERT_TRUE(clip.matches_live());
+
+    // a line saved under an old name loads once the project's renamer changes it
+    const char* old_lines[] = {"oldchild~val=77"};
+    TEST_ASSERT_TRUE(loaded.capture_text(&root, old_lines, 1, SL_SCOPE_ALL, &skipped));
+    TEST_ASSERT_EQUAL_UINT(1, skipped);
+    sl_set_line_renamer([](const char* line, char* out, size_t out_size) -> bool {
+        if (strncmp(line, "oldchild~", 9) != 0) return false;
+        snprintf(out, out_size, "child~%s", line + 9);
+        return true;
+    });
+    TEST_ASSERT_TRUE(loaded.capture_text(&root, old_lines, 1, SL_SCOPE_ALL, &skipped));
+    sl_set_line_renamer(nullptr);
+    TEST_ASSERT_EQUAL_UINT(0, skipped);
+    TEST_ASSERT_TRUE(loaded.apply_strict());
+    TEST_ASSERT_EQUAL_INT(77, root.child.value);
 }
 
 void test_direct_scalar_and_byte_array_snapshots() {
@@ -978,6 +993,10 @@ void test_snapshot_set_apply_strict_owners_and_one_allocation() {
     TEST_ASSERT_EQUAL_INT(10, root.first.value);
     TEST_ASSERT_EQUAL_INT(1, root.first.notifications);
 }
+
+// Unity calls these around each test. MinGW needs them to exist.
+void setUp() {}
+void tearDown() {}
 
 int main(int argc, char** argv) {
     UNITY_BEGIN();
