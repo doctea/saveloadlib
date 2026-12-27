@@ -5,7 +5,10 @@
 #include "saveloadlib.h"
 #include "saveload_settings.h"
 
-// Reuse test host classes from test_saveload.cpp
+// Cut-down copies of test_saveload.cpp's host classes. Private to this file: PlatformIO links both files
+// into one program, and two different classes with the same name would get mixed up.
+namespace {
+
 class SingleIntHost : public SHStorage<0, 1> {
 public:
     int value = 3;
@@ -81,6 +84,8 @@ public:
         }
     }
 };
+
+}    // namespace
 
 static void collect_line_cb(const char* line, void* ctx) {
     auto* out = static_cast<std::vector<std::string>*>(ctx);
