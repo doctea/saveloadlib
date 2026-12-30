@@ -345,6 +345,28 @@ struct SaveableSettingBase {
 
 struct ISaveableSettingHost;
 
+// Optional: lets a project save a value other than the live one, e.g. when something temporary is on
+// top of it. Asked for each setting as it's saved: write "label=value" (as snapshot_text() does) to out
+// and return true, or return false to save the live value. Set it around a save, then clear it.
+using SL_SaveValue = bool (*)(ISaveableSettingHost* owner, SaveableSettingBase* setting, char* out, size_t out_size);
+
+inline SL_SaveValue& sl_save_value() {
+  static SL_SaveValue save_value = nullptr;
+  return save_value;
+}
+
+inline void sl_set_save_value(SL_SaveValue save_value) { sl_save_value() = save_value; }
+
+// The text to save for a setting, without its "label=". Use it before the next call.
+inline const char* sl_value_to_save(ISaveableSettingHost* owner, SaveableSettingBase* setting) {
+  static char replaced[SL_MAX_LINE];
+  const char* line = nullptr;
+  if (sl_save_value() && sl_save_value()(owner, setting, replaced, sizeof(replaced))) line = replaced;
+  else line = setting->get_line();
+  const char* equals = strchr(line, '=');
+  return equals ? equals + 1 : line;
+}
+
 struct SL_ChangeBinding {
   ISaveableSettingHost* owner;
   SaveableSettingBase* setting;
@@ -589,8 +611,7 @@ struct ISaveableSettingHost {
       if (!(settings[i].mask & scope)) {
         continue;  // not in the requested scope
       }
-      const char* kv = settings[i].setting->get_line();
-      const char* val = strchr(kv, '=') ? strchr(kv, '=') + 1 : kv;
+      const char* val = sl_value_to_save(this, settings[i].setting);
       if (prefix_len == 0) {
         snprintf(out, SL_MAX_LINE, "%s=%s", settings[i].setting->label, val);
       } else {
@@ -616,8 +637,7 @@ struct ISaveableSettingHost {
     static char out[SL_MAX_LINE];
     for (uint8_t i = 0; i < setting_count; ++i) {
       if (!(settings[i].mask & scope)) continue;
-      const char* kv = settings[i].setting->get_line();
-      const char* val = strchr(kv, '=') ? strchr(kv, '=') + 1 : kv;
+      const char* val = sl_value_to_save(this, settings[i].setting);
       if (prefix_len == 0) {
         snprintf(out, SL_MAX_LINE, "%s=%s", settings[i].setting->label, val);
       } else {

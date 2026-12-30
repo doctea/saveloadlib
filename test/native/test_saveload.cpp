@@ -994,6 +994,42 @@ void test_snapshot_set_apply_strict_owners_and_one_allocation() {
     TEST_ASSERT_EQUAL_INT(1, root.first.notifications);
 }
 
+// A save can write another value for a setting; the live one doesn't change
+static SaveableSettingBase* replaced_setting = nullptr;
+
+void test_save_value_replaces_the_live_one() {
+    StrictRoot root;
+    root.setup_saveable_settings();
+    root.first.value = 10;
+    root.second.value = 20;
+    replaced_setting = root.first.settings[0].setting;
+
+    static std::string saved;
+    const auto save = [&root]() {
+        saved.clear();
+        char prefix[1] = {0};
+        root.save_recursive(prefix, 0, [](const char* line) { saved += line; saved += '\n'; }, SL_SCOPE_ALL);
+    };
+    save();
+    const std::string live = saved;
+    TEST_ASSERT_TRUE(live.find("=10\n") != std::string::npos);
+
+    sl_set_save_value([](ISaveableSettingHost*, SaveableSettingBase* setting, char* out, size_t out_size) -> bool {
+        if (setting != replaced_setting) return false;
+        snprintf(out, out_size, "%s=99", setting->label);
+        return true;
+    });
+    save();
+    TEST_ASSERT_TRUE(saved.find("=99\n") != std::string::npos);
+    TEST_ASSERT_TRUE(saved.find("=10\n") == std::string::npos);
+    TEST_ASSERT_TRUE(saved.find("=20\n") != std::string::npos);
+    TEST_ASSERT_EQUAL_INT(10, root.first.value);
+
+    sl_set_save_value(nullptr);
+    save();
+    TEST_ASSERT_TRUE(saved == live);
+}
+
 // Unity calls these around each test. MinGW needs them to exist.
 void setUp() {}
 void tearDown() {}
@@ -1007,6 +1043,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_snapshot_set_matches_live_by_scope);
     RUN_TEST(test_snapshot_set_apply_strict_owners_and_one_allocation);
     RUN_TEST(test_snapshot_set_text_round_trip);
+    RUN_TEST(test_save_value_replaces_the_live_one);
     RUN_TEST(test_direct_scalar_and_byte_array_snapshots);
     RUN_TEST(test_three_level_nested_route_and_round_trip);
     RUN_TEST(test_multiple_settings_per_host);
