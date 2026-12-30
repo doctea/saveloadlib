@@ -81,14 +81,14 @@ static void sl_read_lines_from_buffer(
       : (size_t)(end - cursor);
 
     if (line_length >= SL_MAX_LINE) {
-      Serial_printf(F("Oversized line of length %d: %.*s\n"), (int)line_length, (int)line_length, cursor);
+      Serial_printf("Oversized line of length %d: %.*s\n", (int)line_length, (int)line_length, cursor);
       ++report.oversized_lines;
     } else {
       memcpy(line, cursor, line_length);
       line[line_length] = '\0';
       ++report.lines_read;
       if (!sl_deliver_line(line, callback, context)) {
-        Serial_printf(F("Callback failed for line: %s\n"), line);
+        Serial_printf("Callback failed for line: %s\n", line);
         report.callback_failed = true;
       }
     }
