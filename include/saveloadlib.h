@@ -347,7 +347,8 @@ struct ISaveableSettingHost;
 
 // Optional: lets a project save a value other than the live one, e.g. when something temporary is on
 // top of it. Asked for each setting as it's saved: write "label=value" (as snapshot_text() does) to out
-// and return true, or return false to save the live value. Set it around a save, then clear it.
+// and return true, or return false to save the live value. Return true with out left empty to leave the
+// setting out of the file. Set it around a save, then clear it.
 using SL_SaveValue = bool (*)(ISaveableSettingHost* owner, SaveableSettingBase* setting, char* out, size_t out_size);
 
 inline SL_SaveValue& sl_save_value() {
@@ -357,12 +358,18 @@ inline SL_SaveValue& sl_save_value() {
 
 inline void sl_set_save_value(SL_SaveValue save_value) { sl_save_value() = save_value; }
 
-// The text to save for a setting, without its "label=". Use it before the next call.
+// The text to save for a setting, without its "label=", or nullptr to leave it out. Use it before the
+// next call.
 inline const char* sl_value_to_save(ISaveableSettingHost* owner, SaveableSettingBase* setting) {
   static char replaced[SL_MAX_LINE];
   const char* line = nullptr;
-  if (sl_save_value() && sl_save_value()(owner, setting, replaced, sizeof(replaced))) line = replaced;
-  else line = setting->get_line();
+  replaced[0] = '\0';
+  if (sl_save_value() && sl_save_value()(owner, setting, replaced, sizeof(replaced))) {
+    if (replaced[0] == '\0') return nullptr;
+    line = replaced;
+  } else {
+    line = setting->get_line();
+  }
   const char* equals = strchr(line, '=');
   return equals ? equals + 1 : line;
 }
@@ -612,6 +619,7 @@ struct ISaveableSettingHost {
         continue;  // not in the requested scope
       }
       const char* val = sl_value_to_save(this, settings[i].setting);
+      if (!val) continue;
       if (prefix_len == 0) {
         snprintf(out, SL_MAX_LINE, "%s=%s", settings[i].setting->label, val);
       } else {
@@ -638,6 +646,7 @@ struct ISaveableSettingHost {
     for (uint8_t i = 0; i < setting_count; ++i) {
       if (!(settings[i].mask & scope)) continue;
       const char* val = sl_value_to_save(this, settings[i].setting);
+      if (!val) continue;
       if (prefix_len == 0) {
         snprintf(out, SL_MAX_LINE, "%s=%s", settings[i].setting->label, val);
       } else {
@@ -884,6 +893,54 @@ public:
       if (!(mask & scope)) continue;
       const SL_SnapshotValue captured{entry.bytes, entry.size, entry.size};
       if (!entry.setting->snapshot_matches(captured)) return false;
+    }
+    return true;
+  }
+
+  // Capture the live values of the baseline's settings that no longer hold its values. The same
+  // result as capture_host() then replace_with_diff(), but it only looks at the baseline's settings
+  // instead of walking the whole tree, and allocates nothing if none have changed.
+  bool capture_changed(const SL_SnapshotSet& baseline) {
+    clear();
+    size_t needed_entries = 0;
+    size_t needed_bytes = 0;
+    size_t first = 0;
+    size_t last = 0;
+    for (size_t index = 0; index < baseline.count; ++index) {
+      const SL_SnapshotEntry& before = baseline.entries[index];
+      const SL_SnapshotValue value{before.bytes, before.size, before.size};
+      if (before.setting->snapshot_matches(value)) continue;
+      const size_t size = before.setting->snapshot_size();
+      if (!size) continue;
+      if (needed_entries == 0) first = index;
+      last = index;
+      ++needed_entries;
+      needed_bytes += size;
+    }
+    if (needed_entries == 0) return true;
+
+    const size_t entry_bytes = needed_entries * sizeof(SL_SnapshotEntry);
+    block_owner_ = alloc_(entry_bytes + needed_bytes);
+    if (!block_owner_) return false;
+    block_ = block_owner_;
+    entries = static_cast<SL_SnapshotEntry*>(block_owner_);
+    unsigned char* data = reinterpret_cast<unsigned char*>(block_owner_) + entry_bytes;
+    size_t remaining = needed_bytes;
+    for (size_t index = first; index <= last && count < needed_entries; ++index) {
+      const SL_SnapshotEntry& before = baseline.entries[index];
+      const SL_SnapshotValue value{before.bytes, before.size, before.size};
+      if (before.setting->snapshot_matches(value)) continue;
+      const size_t size = before.setting->snapshot_size();
+      if (!size) continue;
+      SL_SnapshotValue snapshot{data, size, 0};
+      if (size > remaining || !before.setting->capture_snapshot(snapshot)) {
+        clear();
+        return false;
+      }
+      entries[count] = {before.owner, before.setting, data, snapshot.size};
+      data += size;
+      remaining -= size;
+      ++count;
     }
     return true;
   }

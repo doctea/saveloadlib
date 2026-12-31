@@ -1025,6 +1025,15 @@ void test_save_value_replaces_the_live_one() {
     TEST_ASSERT_TRUE(saved.find("=20\n") != std::string::npos);
     TEST_ASSERT_EQUAL_INT(10, root.first.value);
 
+    // true with nothing written: left out, and only that one
+    sl_set_save_value([](ISaveableSettingHost*, SaveableSettingBase* setting, char*, size_t) -> bool {
+        return setting == replaced_setting;
+    });
+    save();
+    TEST_ASSERT_TRUE(saved.find("=10\n") == std::string::npos);
+    TEST_ASSERT_TRUE(saved.find("=20\n") != std::string::npos);
+    TEST_ASSERT_EQUAL_INT((int)live.size(), (int)(saved.size() + live.find('\n') + 1));
+
     sl_set_save_value(nullptr);
     save();
     TEST_ASSERT_TRUE(saved == live);
