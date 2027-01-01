@@ -27,4 +27,5 @@ jobs:
       - name: pio test -e native
         working-directory: saveloadlib
         run: pio test -e native
-      # test/native/test_subtree_host.js is left out until its stubs define F() and Serial_printf.
+      - name: File loading and change sets
+        run: node saveloadlib/test/native/test_subtree_host.js

@@ -4,12 +4,13 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 
 const implementation = fs.readFileSync(path.join(__dirname, '../../src/sl_file_io.cpp'), 'utf8');
-const extract = expression => {
-    const match = implementation.match(expression);
+const header = fs.readFileSync(path.join(__dirname, '../../include/saveloadlib.h'), 'utf8');
+const extract = (expression, text = implementation) => {
+    const match = text.match(expression);
     if (!match) throw new Error(`Could not find ${expression}`);
     return match[0];
 };
-const fileIoGlobals = extract(/static char\*  sl_file_read_buf[\s\S]*?(?=int sl_tokenise_inplace)/);
+const lineRenamer = extract(/using SL_LineRenamer = [\s\S]*?\n\}/, header);
 const parser = extract(/int sl_tokenise_inplace\([\s\S]*?(?=bool sl_parse_line_buffer_into)/);
 const parseLine = extract(/bool sl_parse_line_buffer_into\([\s\S]*?(?=SL_FileReadReport sl_read_file_lines)/);
 const fileReader = extract(/SL_FileReadReport sl_read_file_lines\([\s\S]*?(?=static bool sl_load_legacy_line)/);
@@ -27,7 +28,13 @@ const source = `
 #include "GenericList.h"
 #define ENABLE_SD
 #define FILE_READ 0
+#define FILE_WRITE 1
 #define SL_MAX_LINE 512
+#define SL_MAX_PATH_FOR_TEMP 128
+#define SL_SAVE_END_MARKER "#saveloadlib_end"
+#define Serial_printf(...) ((void)0)
+#define Warn_printf(...) ((void)0)
+${lineRenamer}
 using sl_scope_t = uint8_t;
 struct ISaveableSettingHost;
 struct SL_FileReadReport {
@@ -70,7 +77,8 @@ struct File {
     explicit operator bool() const { return data != nullptr; }
     size_t size() const { return data->size(); }
     size_t position() const { return offset; }
-    size_t read(uint8_t *buffer, size_t length) { std::memcpy(buffer, data->data(), length); offset += length; return length; }
+    void seek(size_t position) { offset = position; }
+    size_t read(uint8_t *buffer, size_t length) { std::memcpy(buffer, data->data() + offset, length); offset += length; return length; }
     bool available() const { return offset < data->size(); }
     size_t readBytesUntil(char delimiter, char *buffer, size_t length) {
         size_t used = 0;
@@ -82,6 +90,9 @@ struct File {
 struct Storage {
     std::map<std::string, std::string> files;
     File open(const char *path, int) { auto found = files.find(path); return found == files.end() ? File{} : File{&found->second, 0}; }
+    bool exists(const char *path) { return files.count(path) != 0; }
+    bool remove(const char *path) { return files.erase(path) != 0; }
+    bool rename(const char *from, const char *to) { files[to] = files[from]; return remove(from); }
 } SD;
 static char *sl_file_read_buf = nullptr;
 static size_t sl_file_read_buf_size = 0;
@@ -154,8 +165,9 @@ struct File {
         : data(input), output(target), offset(position) {}
     explicit operator bool() const { return data != nullptr || output != nullptr; }
     size_t size() const { return data ? data->size() : 0; }
-    size_t read(uint8_t *buffer, size_t length) { if (length > read_limit) length = read_limit; std::memcpy(buffer, data->data(), length); offset += length; return length; }
+    size_t read(uint8_t *buffer, size_t length) { if (length > read_limit) length = read_limit; std::memcpy(buffer, data->data() + offset, length); offset += length; return length; }
     size_t position() const { return offset; }
+    void seek(size_t position) { offset = position; }
     bool available() const { return offset < data->size() && offset < stream_limit; }
     size_t readBytesUntil(char delimiter, char *buffer, size_t length) {
         size_t used = 0; while (available() && used < length) { char value = (*data)[offset++]; if (value == delimiter) break; buffer[used++] = value; } return used;
@@ -169,7 +181,9 @@ struct Storage {
         if (mode == FILE_WRITE) { std::string &text = files[path]; text.clear(); return File(&text, 0, &text); }
         auto found = files.find(path); return found == files.end() ? File{} : File(&found->second);
     }
+    bool exists(const char *path) { return files.count(path) != 0; }
     bool remove(const char *path) { return files.erase(path) != 0; }
+    bool rename(const char *from, const char *to) { files[to] = files[from]; return remove(from); }
 } SD;
 ${parser}
 ${parseLine}
@@ -420,6 +434,15 @@ int main() {
     assert(saved_from_file.stage_file("saved_changeset"));
     SL_ChangePreview file_round_trip = saved_from_file.preview(&changes_host);
     assert(file_round_trip.changed == 0 && file_round_trip.unchanged == 1);
+
+    // saves go through a .tmp file; a finished one is recovered if the real file is missing
+    assert(!SD.exists("saved_changeset.tmp"));
+    SD.rename("saved_changeset", "saved_changeset.tmp");
+    SL_ChangeSet recovered;
+    assert(recovered.stage_file("saved_changeset") && recovered.preview(&changes_host).unchanged == 1);
+    assert(SD.exists("saved_changeset") && !SD.exists("saved_changeset.tmp"));
+    SD.files["unfinished.tmp"] = "value=99\\n";
+    assert(!recovered.stage_file("unfinished") && !SD.exists("unfinished"));
 
     for (int index = 0; index < lines.size(); ++index) SD.files["preset"] += std::string(lines.get(index).c_str()) + "\\n";
     destination.value = destination.leaf.value = 0;
