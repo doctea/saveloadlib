@@ -8,7 +8,14 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
+      # The native env expects foundling next to this repo.
       - uses: actions/checkout@v4
+        with:
+          path: saveloadlib
+      - uses: actions/checkout@v4
+        with:
+          repository: doctea/foundling
+          path: foundling
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
@@ -18,5 +25,6 @@ jobs:
           key: pio-${{ runner.os }}
       - run: pip install platformio
       - name: pio test -e native
+        working-directory: saveloadlib
         run: pio test -e native
       # test/native/test_subtree_host.js is left out until its stubs define F() and Serial_printf.

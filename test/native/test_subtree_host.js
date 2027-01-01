@@ -24,6 +24,7 @@ const source = `
 #include <string>
 #include <vector>
 #include <map>
+#include "GenericList.h"
 #define ENABLE_SD
 #define FILE_READ 0
 #define SL_MAX_LINE 512
@@ -44,14 +45,9 @@ struct SL_LegacyLoadContext {
 };
 struct String {
     std::string text;
+    String() = default;
     String(const char *value) : text(value) {}
     void toCharArray(char *output, size_t size) const { std::strncpy(output, text.c_str(), size - 1); output[size - 1] = 0; }
-};
-template<class T> struct LinkedList {
-    std::vector<T> values;
-    size_t size() const { return values.size(); }
-    const T &get(size_t index) const { return values[index]; }
-    void add(const T &value) { values.push_back(value); }
 };
 struct ISaveableSettingHost {
     const char *path_segment;
@@ -107,7 +103,7 @@ int main() {
     assert(target.loaded["value"] == "42" && target.loaded["child~amount"] == "0.5");
     assert(target.notifications == 2);
     assert(!sl_load_from_file_into(&target, "missing", 4) && target.notifications == 2);
-    LinkedList<String> lines; lines.add(String("value=17")); lines.add(String("child~amount=1")); lines.add(String("other=5"));
+    GenericList<String> lines; lines.add(String("value=17")); lines.add(String("child~amount=1")); lines.add(String("other=5"));
     assert(sl_load_from_linkedlist_into(&target, lines, 4));
     assert(target.loaded["value"] == "17" && target.loaded["child~amount"] == "1" && target.loaded["other"] == "5" && target.notifications == 3);
     assert(sl_load_from_linkedlist("ignored", lines, 4));
@@ -317,7 +313,7 @@ int main() {
 
     Mixer source("Mixer One"), destination("Mixer Two"), unrelated("root");
     SL_ROOT = &unrelated; source.value = 2; source.leaf.value = 77;
-    LinkedList<String> lines; sl_save_to_linkedlist(&source, lines, SL_SCOPE_SCENE);
+    GenericList<String> lines; sl_save_to_linkedlist(&source, lines, SL_SCOPE_SCENE);
     assert(sl_load_from_linkedlist_into(&destination, lines, SL_SCOPE_SCENE));
     assert(destination.value == 2 && destination.leaf.value == 77);
     assert(destination.notified == 1 && destination.leaf.notified == 1 && unrelated.notified == 0);
@@ -436,7 +432,7 @@ try {
     const cpp = path.join(temporary, 'test.cpp');
     const binary = path.join(temporary, process.platform === 'win32' ? 'test.exe' : 'test');
     fs.writeFileSync(cpp, source);
-    const compile = spawnSync(process.env.CXX || 'g++', ['-std=c++14', '-fsanitize=undefined', cpp, '-o', binary], { stdio: 'inherit' });
+    const compile = spawnSync(process.env.CXX || 'g++', ['-std=c++14', '-fsanitize=undefined', '-I' + path.join(__dirname, '../../../foundling/include'), cpp, '-o', binary], { stdio: 'inherit' });
     if (compile.error || compile.status !== 0) throw compile.error || new Error('Compilation failed');
     const run = spawnSync(binary, [], { stdio: 'inherit' });
     if (run.error || run.status !== 0) throw run.error || new Error('Subtree load test failed');

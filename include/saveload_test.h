@@ -10,7 +10,6 @@
 
 #include "shared_debug.h"
 #include "functional-vlpp.h"
-#include "LinkedList.h"
 
 #include "saveload_settings.h"
 
@@ -47,8 +46,8 @@ class TestSaveableObject : public SHStorage<0, 4> {  // 4 settings; no children
         Serial_printf("float_proxy_destination: %f\n", this->float_proxy_destination);
         Serial_printf("bool_value: %d\n", this->bool_value);
 
-        // store the current settings to a LinkedList for later verification
-        LinkedList<String> lines;
+        // store the current settings to a GenericList for later verification
+        GenericList<String> lines;
         sl_print_tree_with_lambda(
             this,
             [&lines](const char* line) { lines.add(String(line)); },
@@ -85,13 +84,14 @@ class TestSaveableObject : public SHStorage<0, 4> {  // 4 settings; no children
         sl_load_from_linkedlist("TestObject", lines);
 
         // now save again to a new list and compare
-        LinkedList<String> lines_after_load;
+        GenericList<String> lines_after_load;
         sl_print_tree_with_lambda(
             this,
             [&lines_after_load](const char* line) { lines_after_load.add(String(line)); },
             1 // max depth 1 to just get settings, no children (this object has no children anyway)
         );
-        // print the new captured lines for verification        Serial.println("Captured settings lines after load:");
+        // print the new captured lines for verification
+        Serial_println("Captured settings lines after load:");
         for (auto& line : lines_after_load) {
             Serial_println(line);
         }

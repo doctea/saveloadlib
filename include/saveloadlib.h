@@ -20,7 +20,7 @@ class Print;
   #include <LittleFS.h>
 #endif
 
-#include "LinkedList.h"
+#include <GenericList.h>
 
 // #include <cstdint>
 // #include <cstddef>
@@ -640,7 +640,7 @@ struct ISaveableSettingHost {
   }
 
   // Context-based variant: allows capturing state in plain C callbacks (e.g. to push
-  // lines into a LinkedList).  Mirrors the logic of the callback-only overload exactly.
+  // lines into a GenericList).  Mirrors the logic of the callback-only overload exactly.
   virtual void save_recursive(char* prefix, size_t prefix_len, void (*output_cb)(const char*, void*), void* ctx, sl_scope_t scope = SL_SCOPE_ALL) {
     static char out[SL_MAX_LINE];
     for (uint8_t i = 0; i < setting_count; ++i) {
@@ -1598,7 +1598,7 @@ public:
   bool stage_file(const char* path);
   bool write_to_file(const char* path) const;
 
-  bool stage_linkedlist(const LinkedList<String>& lines) {
+  bool stage_linkedlist(const GenericList<String>& lines) {
     bool ok = true;
     char line[SL_MAX_LINE];
     for (size_t i = 0; i < lines.size(); ++i) {
@@ -1779,7 +1779,7 @@ public:
     for (Entry* entry = head_; entry; entry = entry->next) output(entry->line, context);
   }
 
-  bool write_to_linkedlist(LinkedList<String>& lines) const {
+  bool write_to_linkedlist(GenericList<String>& lines) const {
     for (Entry* entry = head_; entry; entry = entry->next) lines.add(String(entry->line));
     return true;
   }
@@ -1917,9 +1917,8 @@ struct SHDynamic : virtual public SHDynamicBase {
 extern ISaveableSettingHost* SL_ROOT;
 static inline void sl_register_root(ISaveableSettingHost* r) { SL_ROOT = r; }
 
-// Save the tree into a LinkedList<String>.  Each entry is one "path~key=value" line.
-// Requires LinkedList.h to be already included (it is, via the saveloadlib.h header).
-static inline void sl_save_to_linkedlist(ISaveableSettingHost* root, LinkedList<String>& out, sl_scope_t scope = SL_SCOPE_ALL) {
+// Save the tree into a GenericList<String>.  Each entry is one "path~key=value" line.
+static inline void sl_save_to_linkedlist(ISaveableSettingHost* root, GenericList<String>& out, sl_scope_t scope = SL_SCOPE_ALL) {
   if (!root) return;
   // Write version + scope header lines so the origin of the file is identifiable.
   // #saveloadlib_scope format: 0xNN:SYMBOLIC_NAMES  — hex mask before ':' for machine parsing,
@@ -1934,7 +1933,7 @@ static inline void sl_save_to_linkedlist(ISaveableSettingHost* root, LinkedList<
   char prefix[2] = {0};
   root->save_recursive(prefix, 0,
     [](const char* line, void* ctx) {
-      reinterpret_cast<LinkedList<String>*>(ctx)->add(String(line));
+      reinterpret_cast<GenericList<String>*>(ctx)->add(String(line));
     }, &out, scope);
 }
 
@@ -1960,7 +1959,7 @@ bool sl_load_from_file(const char* path, sl_scope_t scope = SL_SCOPE_ALL);
 // sl_load_from_file_into() would apply the file. The buffer isn't changed.
 bool sl_read_file_into_buffer(const char* path, char* buffer, size_t capacity, size_t& length);
 bool sl_load_from_buffer_into(ISaveableSettingHost* root, const char* buffer, size_t length, sl_scope_t scope = SL_SCOPE_ALL);
-bool sl_load_from_linkedlist(const char* path, const LinkedList<String>& lines, sl_scope_t scope = SL_SCOPE_ALL);
+bool sl_load_from_linkedlist(const char* path, const GenericList<String>& lines, sl_scope_t scope = SL_SCOPE_ALL);
 bool sl_load_from_file_into(ISaveableSettingHost* root, const char* path, sl_scope_t scope = SL_SCOPE_ALL);
 struct SL_LoadReport {
   bool read_ok;
@@ -2015,7 +2014,7 @@ SL_LoadReport sl_load_best_effort_from_file_into(
   SL_LoadFailureCallback on_failure = nullptr,
   void* failure_context = nullptr
 );
-bool sl_load_from_linkedlist_into(ISaveableSettingHost* root, const LinkedList<String>& lines, sl_scope_t scope = SL_SCOPE_ALL);
+bool sl_load_from_linkedlist_into(ISaveableSettingHost* root, const GenericList<String>& lines, sl_scope_t scope = SL_SCOPE_ALL);
 bool sl_save_to_file(ISaveableSettingHost* root, const char* path, sl_scope_t scope = SL_SCOPE_ALL);
 
 // Longest path (including the ".tmp" suffix safe saves use) that saving and recovery handle.

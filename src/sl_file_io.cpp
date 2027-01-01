@@ -316,7 +316,7 @@ bool sl_load_from_buffer_into(
 
 bool sl_load_from_linkedlist_into(
   ISaveableSettingHost* root,
-  const LinkedList<String>& lines,
+  const GenericList<String>& lines,
   sl_scope_t scope
 ) {
   if (!root) return false;
@@ -330,7 +330,7 @@ bool sl_load_from_linkedlist_into(
   return true;
 }
 
-bool sl_load_from_linkedlist(const char* path, const LinkedList<String>& lines, sl_scope_t scope) {
+bool sl_load_from_linkedlist(const char* path, const GenericList<String>& lines, sl_scope_t scope) {
   (void)path;
   return sl_load_from_linkedlist_into(SL_ROOT, lines, scope);
 }

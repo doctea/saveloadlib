@@ -5,7 +5,7 @@
 // It loads from a text buffer rather than a file, so there's no card to set up.
 // sl_save_to_file() and sl_load_from_file() do the same with real files.
 //
-// Libraries: foundling, saveloadlib, Functional-Vlpp (doctea fork), LinkedList.
+// Libraries: foundling, saveloadlib, Functional-Vlpp (doctea fork).
 // Build flags: -DENABLE_STORAGE plus -DENABLE_SD or -DENABLE_LITTLEFS (the library's sources
 //              only build with one of them, even when you don't touch files).
 

@@ -19,7 +19,6 @@ lib_deps =
     https://github.com/doctea/foundling
     https://github.com/doctea/saveloadlib
     https://github.com/doctea/Functional-Vlpp      ; doctea's fork
-    vortigont/LinkedList
 build_flags =
     -DENABLE_STORAGE
     -DENABLE_SD            ; or -DENABLE_LITTLEFS: the library only builds with one of them
